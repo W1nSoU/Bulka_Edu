@@ -182,18 +182,25 @@ class MaterialNotificationsFlowTest(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO managers VALUES (2003, 'Terr VV', 't2', '', 'Київ', 'Територіал', 'ВВ', 'active')"
             )
             await db.execute(
+                "INSERT INTO managers VALUES (2004, 'Admin 1', 'adm1', '', 'Київ', 'Адміністратор', '', 'active')"
+            )
+            await db.execute(
                 "INSERT INTO managers VALUES (1001, 'Observer', 'obs', '', 'Київ', 'Наглядач', '', 'active')"
             )
             await db.commit()
 
-        with patch("database.positions.get_position_direction", new=AsyncMock(return_value="ТЗ")):
+        with (
+            patch("database.positions.get_position_direction", new=AsyncMock(return_value="ТЗ")),
+            patch("bot.config.MAIN_DEVELOPER_ID", 0),
+        ):
             stats = await mn.get_recipients_preview_stats("Продавець")
-            # 45 users - 1 excluded observer (1001) + 1 manager (2001) + 1 territorial ТЗ (2002) = 46
-            self.assertEqual(stats["total"], 46)
+            # 45 users - 1 excluded observer (1001) + 1 manager (2001) + 1 territorial ТЗ (2002) + 1 admin (2004) = 47
+            self.assertEqual(stats["total"], 47)
             self.assertEqual(stats["workers"], 34)
             self.assertEqual(stats["interns"], 10)
             self.assertEqual(stats["managers"], 1)
             self.assertEqual(stats["territorials"], 1)
+            self.assertEqual(stats["admins"], 1)
             self.assertEqual(stats["waves"], 2)
 
             event_id = await mn.create_material_change_event(
@@ -204,12 +211,12 @@ class MaterialNotificationsFlowTest(unittest.IsolatedAsyncioTestCase):
                 [{"text": "Прийом яєць", "change_type": "added", "day": 1}],
             )
             created = await mn.create_recipients_for_event(event_id, "Продавець")
-            self.assertEqual(created, 46)
+            self.assertEqual(created, 47)
 
         w1 = await mn.get_pending_wave_recipients(wave_number=1, event_id=event_id)
         w2 = await mn.get_pending_wave_recipients(wave_number=2, event_id=event_id)
         self.assertEqual(len(w1), 40)
-        self.assertEqual(len(w2), 6)
+        self.assertEqual(len(w2), 7)
         self.assertEqual(await mn.get_events_with_pending_recipients(), [event_id])
 
         # Mark recipient 1002 sent recently -> ack should be on time (is_late=False)
@@ -302,6 +309,182 @@ class MaterialNotificationsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_msg.message_id, 888)
         msg.bot.send_photo.assert_awaited_once()
         msg.delete.assert_awaited_once()
+
+    def test_empty_pages_filtered_in_broadcaster_and_parser(self):
+        from bot.menus.developer import parse_material_content
+
+        raw_pages = [
+            {"text": "Перша сторінка", "change_type": "added", "day": 1, "material_page_idx": 0},
+            {"text": ""},
+            {"text": "   \n  "},
+            "",
+            {"text": "", "photo": "photo_only_ok", "change_type": "added", "day": 1},
+        ]
+        norm = wb.normalize_change_pages(raw_pages, default_day=1)
+        self.assertEqual(len(norm), 2)
+        self.assertEqual(norm[0]["text"], "Перша сторінка")
+        self.assertEqual(norm[0]["material_page_idx"], 0)
+        self.assertEqual(norm[1]["photo"], "photo_only_ok")
+
+        parsed = parse_material_content(json.dumps([
+            {"text": "Стор 1"},
+            {"text": ""},
+            {"text": "   "},
+            {"text": "", "photo": "p2"},
+        ]))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["text"], "Стор 1")
+        self.assertEqual(parsed[1]["photo"], "p2")
+
+    async def test_admins_and_exact_territorial_direction_matching(self):
+        async with aiosqlite.connect(self.users_db) as db:
+            await db.execute(
+                "INSERT INTO users (user_id, full_name, username, role, city, shop, status) VALUES (3001, 'Admin User', 'au', 'Адміністратор', 'Львів', 'Офіс', 'Працівник')"
+            )
+            await db.commit()
+
+        async with aiosqlite.connect(self.managers_db) as db:
+            await db.execute(
+                "INSERT INTO managers VALUES (4001, 'Admin Mgr', 'am', '', 'Київ', 'Адміністратор', '', 'active')"
+            )
+            await db.execute(
+                "INSERT INTO managers VALUES (4002, 'Terr TT', 'tt', '', 'Київ', 'Територіал', 'ТТ', 'active')"
+            )
+            await db.execute(
+                "INSERT INTO managers VALUES (4003, 'Terr Empty', 'te', '', 'Київ', 'Територіал', '', 'active')"
+            )
+            await db.execute(
+                "INSERT INTO managers VALUES (4004, 'Terr VV', 'tv', '', 'Київ', 'Територіал', 'ВВ', 'active')"
+            )
+            await db.execute(
+                "INSERT INTO managers VALUES (4005, 'Admin Fired', 'af', '', 'Київ', 'Адміністратор', '', 'fired')"
+            )
+            await db.commit()
+
+        with (
+            patch("database.positions.get_position_direction", new=AsyncMock(return_value="ТЗ")),
+            patch("bot.config.MAIN_DEVELOPER_ID", 9999),
+        ):
+            tz_stats = await mn.get_recipients_preview_stats("Продавець")
+            # 2 active admins from DB (3001, 4001) + MAIN_DEVELOPER_ID (9999) = 3; Terr TT + Terr Empty = 2
+            self.assertEqual(tz_stats["admins"], 3)
+            self.assertEqual(tz_stats["territorials"], 2)
+
+        with (
+            patch("database.positions.get_position_direction", new=AsyncMock(return_value="ВВ")),
+            patch("bot.config.MAIN_DEVELOPER_ID", 9999),
+        ):
+            vv_stats = await mn.get_recipients_preview_stats("ВВ Пекар")
+            # Only Terr VV gets ВВ; empty territorial is treated as ТЗ, not ВВ
+            self.assertEqual(vv_stats["admins"], 3)
+            self.assertEqual(vv_stats["territorials"], 1)
+
+    async def test_material_range_shift_edit_and_revert(self):
+        import database.materials as mats
+        from bot.menus.developer import (
+            _capture_material_snapshot,
+            developer_notify_edit_page_process,
+            developer_notify_revert,
+            parse_material_content,
+        )
+
+        mat_db = os.path.join(self.tmpdir.name, "materials.db")
+        orig_mats_db = mats.DB_PATH
+        mats.DB_PATH = mat_db
+        try:
+            async with aiosqlite.connect(mat_db) as db:
+                await db.execute(
+                    """
+                    CREATE TABLE materials (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        role TEXT NOT NULL,
+                        day INTEGER NOT NULL,
+                        content_type TEXT NOT NULL,
+                        title TEXT,
+                        content TEXT,
+                        resource_url TEXT,
+                        summary TEXT,
+                        order_index INTEGER DEFAULT 0,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(role, day, content_type, order_index)
+                    )
+                    """
+                )
+                await db.commit()
+
+            # 1) Create 50-page material and replace 5-25 (21 pages) with 22 pages -> 51 pages
+            orig_pages = [{"text": f"Сторінка {i}"} for i in range(1, 51)]
+            mat_id = await mats.add_or_update_material(
+                "Продавець", 1, "text", "День 1", json.dumps(orig_pages, ensure_ascii=False), None
+            )
+            fake_state_data = {}
+
+            class _FakeState:
+                async def get_data(self):
+                    return dict(fake_state_data)
+
+                async def update_data(self, **kwargs):
+                    fake_state_data.update(kwargs)
+
+                async def set_state(self, st):
+                    fake_state_data["_state"] = st
+
+            st = _FakeState()
+            await _capture_material_snapshot(st, mat_id, "Продавець", 1, "text")
+
+            new_22 = [{"text": f"Нова {i}"} for i in range(1, 23)]
+            updated_pages = list(orig_pages)
+            updated_pages[4:25] = new_22
+            self.assertEqual(len(updated_pages), 51)
+            self.assertEqual(updated_pages[3]["text"], "Сторінка 4")
+            self.assertEqual(updated_pages[4]["text"], "Нова 1")
+            self.assertEqual(updated_pages[26]["text"], "Сторінка 26")
+
+            await mats.update_material_content(mat_id, json.dumps(updated_pages, ensure_ascii=False))
+            await st.update_data(
+                ann_role="Продавець",
+                ann_day=1,
+                ann_content_type="text",
+                ann_target_material_id=mat_id,
+                ann_current_items=[{**p, "change_type": "modified", "material_page_idx": 4 + i} for i, p in enumerate(new_22)],
+                notify_edit_page_idx=0,
+            )
+
+            # 2) Edit page 0 of preview -> updates both preview item and page index 4 in DB
+            msg = MagicMock()
+            msg.caption = None
+            msg.text = "Виправлена Нова 1"
+            msg.photo = None
+            msg.chat.id = 123
+            msg.answer = AsyncMock()
+            msg.bot.send_message = AsyncMock(return_value=MagicMock(message_id=10))
+            await developer_notify_edit_page_process(msg, st)
+
+            mat_after_edit = await mats.get_material_by_id(mat_id)
+            pages_after_edit = parse_material_content(mat_after_edit["content"])
+            self.assertEqual(pages_after_edit[4]["text"], "Виправлена Нова 1")
+            self.assertEqual(fake_state_data["ann_current_items"][0]["text"], "Виправлена Нова 1")
+
+            # 3) Revert changes -> restores exact original 50 pages
+            cb = MagicMock()
+            cb.from_user.id = 9999
+            cb.message = MagicMock()
+            cb.message.photo = None
+            cb.message.video = None
+            cb.message.document = None
+            cb.message.edit_text = AsyncMock()
+            cb.message.answer = AsyncMock()
+            cb.answer = AsyncMock()
+
+            with patch("bot.menus.developer._ensure_developer", new=AsyncMock(return_value=True)):
+                await developer_notify_revert(cb, st)
+
+            mat_reverted = await mats.get_material_by_id(mat_id)
+            pages_reverted = parse_material_content(mat_reverted["content"])
+            self.assertEqual(len(pages_reverted), 50)
+            self.assertEqual(pages_reverted[4]["text"], "Сторінка 5")
+        finally:
+            mats.DB_PATH = orig_mats_db
 
 
 if __name__ == "__main__":

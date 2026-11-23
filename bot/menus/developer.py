@@ -110,6 +110,7 @@ from database.materials import (
     update_material_content,
     update_material_resource_url,
     add_or_update_material,
+    delete_material_by_id,
     get_test_by_role_and_day,
     get_material_by_id, # NEW IMPORT
     toggle_test_status,
@@ -166,6 +167,8 @@ class DeveloperStates(StatesGroup):
     waiting_insert_array_content = State() # FSM цикл для вставки масиву до команди ГОТОВО
     waiting_replace_range = State() # очікування діапазону сторінок для заміни, напр. "3-5"
     waiting_replace_array_content = State() # FSM цикл для заміни до команди ГОТОВО
+    waiting_replace_all_parts = State() # FSM цикл для повної заміни навчання в дні
+    waiting_preview_page_edit = State() # редагування конкретної сторінки в попередньому перегляді
     waiting_announce_decision = State() # рішення щодо розсилки повідомлень користувачам
     waiting_announce_mode = State() # вибір режиму: вручну чи автоматично (і опціональний коментар)
     waiting_announce_comment = State() # очікування короткого коментаря зверху в авто-режимі
@@ -4441,6 +4444,45 @@ async def developer_materials_select_type(callback: CallbackQuery, state: FSMCon
     await callback.answer()
 
 
+def _extract_page_from_message(message: Message) -> dict | None:
+    """Витягує сторінку (текст та/або фото) з повідомлення, ігноруючи повністю порожні."""
+    raw_text = (message.caption if message.caption is not None else (message.text or "")).strip()
+    photo_id = message.photo[-1].file_id if message.photo else None
+    if not raw_text and not photo_id:
+        return None
+    page = {"text": raw_text}
+    if photo_id:
+        page["photo"] = photo_id
+    return page
+
+
+async def _capture_material_snapshot(
+    state: FSMContext,
+    material_id: int | None,
+    role: str,
+    day: int,
+    content_type: str,
+) -> dict | None:
+    """Зберігає знімок матеріалу до редагування, щоб мати змогу повністю скасувати зміни."""
+    mat = await get_material_by_id(material_id) if material_id else None
+    if not mat and role:
+        mat = await get_material_by_role_day_type(role, day, content_type)
+    snapshot = {
+        "existed": bool(mat),
+        "material_id": mat["id"] if mat else None,
+        "role": role,
+        "day": day,
+        "content_type": content_type,
+        "content": mat.get("content") if mat else None,
+        "resource_url": mat.get("resource_url") if mat else None,
+    }
+    await state.update_data(
+        ann_prev_snapshot=snapshot,
+        ann_target_material_id=snapshot["material_id"],
+    )
+    return mat
+
+
 def parse_material_content(content: str) -> list[dict]:
     """
     Parses material content which can be:
@@ -4459,12 +4501,14 @@ def parse_material_content(content: str) -> list[dict]:
         try:
             parsed = json.loads(content)
             if isinstance(parsed, list):
-                # Validate items are dicts or can be converted
+                # Validate items are dicts or non-empty strings, skipping completely empty pages
                 normalized = []
                 for item in parsed:
                     if isinstance(item, dict):
-                        normalized.append(item)
-                    elif isinstance(item, str):
+                        text_val = (item.get("text") or "").strip()
+                        if text_val or item.get("photo") or item.get("video"):
+                            normalized.append(item)
+                    elif isinstance(item, str) and item.strip():
                         normalized.append({"text": item})
                 return normalized
         except json.JSONDecodeError:
@@ -4473,7 +4517,7 @@ def parse_material_content(content: str) -> list[dict]:
     # Fallback: Treat as plain text (old format)
     # Use split_text to paginate plain text
     from bot.utils.paginator import split_text
-    text_pages = split_text(content)
+    text_pages = [p for p in split_text(content) if (p or "").strip()]
     return [{"text": p} for p in text_pages]
 
 
@@ -4551,6 +4595,8 @@ async def developer_materials_view(callback: CallbackQuery, state: FSMContext):
         if material:
             buttons.append([InlineKeyboardButton(text="➕ Доповнити", callback_data=f"dev_mat_complement|{content_type}")])
             buttons.append([InlineKeyboardButton(text="🔄 Змінити діапазон сторінок", callback_data=f"dev_mat_replace|{content_type}")])
+            if content_type == "text":
+                buttons.append([InlineKeyboardButton(text="🗑 Замінити все навчання", callback_data=f"dev_mat_replace_all|{content_type}")])
     buttons.append([InlineKeyboardButton(text="🔍 Повний перегляд", callback_data=f"dev_mat_full_view|{content_type}")])
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"dev_mat_day|{day}")])
     
@@ -4662,9 +4708,11 @@ async def developer_process_complement_content(message: Message, state: FSMConte
     pages = parse_material_content(material.get("content", "[]"))
     
     # Prepare new page
-    new_page = {"text": message.caption or message.text or ""}
-    if message.photo:
-        new_page["photo"] = message.photo[-1].file_id
+    new_page = _extract_page_from_message(message)
+    if not new_page:
+        return await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото) — сторінку не додано. Надішліть текст або фото з підписом.")
+
+    await _capture_material_snapshot(state, material_id, role or material.get("role") or "", day or material.get("day") or 1, "text")
 
     # Logic for insertion
     if comp_type == "start":
@@ -4679,6 +4727,9 @@ async def developer_process_complement_content(message: Message, state: FSMConte
         if pos > len(pages): pos = len(pages)
         pages.insert(pos, new_page)
         target_page = pos
+    else:
+        pages.append(new_page)
+        target_page = len(pages) - 1
     
     # Save to DB
     new_content_json = json.dumps(pages, ensure_ascii=False)
@@ -4690,6 +4741,7 @@ async def developer_process_complement_content(message: Message, state: FSMConte
     day = data.get("edit_day") or material.get("day") or 1
     change_item = dict(new_page)
     change_item["change_type"] = "added"
+    change_item["material_page_idx"] = target_page
     await _prompt_material_change_announcement(
         message,
         message.from_user.id,
@@ -4727,13 +4779,12 @@ async def developer_process_insert_mode(callback: CallbackQuery, state: FSMConte
     await callback.answer()
 
 async def developer_process_insert_array_content(message: Message, state: FSMContext):
+    new_page = _extract_page_from_message(message)
+    if not new_page:
+        return await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото) — сторінку не додано.")
+
     data = await state.get_data()
     insert_array = data.get("insert_array", [])
-    
-    new_page = {"text": message.caption or message.text or ""}
-    if message.photo:
-        new_page["photo"] = message.photo[-1].file_id
-        
     insert_array.append(new_page)
     await state.update_data(insert_array=insert_array)
     
@@ -4757,18 +4808,28 @@ async def developer_process_insert_array_done(callback: CallbackQuery, state: FS
         await callback.message.answer("❌ Помилка: матеріал не знайдено.")
         return await state.clear()
 
+    role = data.get("edit_role") or material.get("role") or ""
+    day = data.get("edit_day") or material.get("day") or 1
+    await _capture_material_snapshot(state, material_id, role, day, "text")
+
     pages = parse_material_content(material.get("content", "[]"))
     
     # Logic for insertion
     if comp_type == "start":
+        insert_base_idx = 0
         pages = insert_array + pages
     elif comp_type == "end":
+        insert_base_idx = len(pages)
         pages.extend(insert_array)
     elif comp_type == "between":
         pos = data.get("target_insert_pos", 0)
         if pos < 0: pos = 0
         if pos > len(pages): pos = len(pages)
+        insert_base_idx = pos
         pages = pages[:pos] + insert_array + pages[pos:]
+    else:
+        insert_base_idx = len(pages)
+        pages.extend(insert_array)
     
     # Save to DB
     new_content_json = json.dumps(pages, ensure_ascii=False)
@@ -4776,9 +4837,10 @@ async def developer_process_insert_array_done(callback: CallbackQuery, state: FS
     
     await callback.message.answer(f"✅ Успішно додано {len(insert_array)} сторінок!")
     
-    role = data.get("edit_role") or material.get("role") or ""
-    day = data.get("edit_day") or material.get("day") or 1
-    change_items = [{**p, "change_type": "added"} for p in insert_array]
+    change_items = [
+        {**p, "change_type": "added", "material_page_idx": insert_base_idx + i}
+        for i, p in enumerate(insert_array)
+    ]
     await _prompt_material_change_announcement(
         callback.message,
         callback.from_user.id,
@@ -4795,24 +4857,41 @@ async def developer_process_insert_array_done(callback: CallbackQuery, state: FS
 async def developer_material_replace_range_start(callback: CallbackQuery, state: FSMContext):
     """Start replacing a range of pages."""
     if not await _ensure_developer(callback): return
-    
+
+    data = await state.get_data()
+    material_id = data.get("edit_material_id")
+    material = await get_material_by_id(material_id) if material_id else None
+    pages = parse_material_content(material.get("content", "[]")) if material else []
+    total_pages = len(pages)
+    if total_pages == 0:
+        return await callback.answer("⚠️ У матеріалі ще немає сторінок для заміни.", show_alert=True)
+
+    await state.update_data(replace_total_pages=total_pages)
     await _edit_or_answer(
         callback.message, 
-        "🔄 <b>Заміна діапазону сторінок</b>\n\nВведіть діапазон сторінок для заміни (наприклад, '3-5' або '3 5'):", 
+        f"🔄 <b>Заміна діапазону сторінок</b>\n\nУ матеріалі зараз <b>{total_pages}</b> стор.\nВведіть діапазон сторінок для заміни від 1 до {total_pages} (наприклад, '5-25' або '5 25'):", 
         reply_markup=_cancel_keyboard("dev_mat_menu_back")
     )
     await state.set_state(DeveloperStates.waiting_replace_range)
     await callback.answer()
 
 async def developer_process_replace_range(message: Message, state: FSMContext):
-    text = message.text.replace("-", " ").strip()
+    text = (message.text or "").replace("-", " ").strip()
     parts = text.split()
     if len(parts) != 2 or not all(p.isdigit() for p in parts):
-        return await message.answer("❌ Невірний формат. Введіть два числа, наприклад '3-5' або '3 5'.")
+        return await message.answer("❌ Невірний формат. Введіть два числа, наприклад '5-25' або '5 25'.")
         
     start_idx, end_idx = int(parts[0]), int(parts[1])
-    if start_idx > end_idx or start_idx < 1:
-        return await message.answer("❌ Некоректний діапазон. Перше число має бути менше або дорівнювати другому і більше нуля.")
+    data = await state.get_data()
+    total_pages = data.get("replace_total_pages")
+    if total_pages is None:
+        material = await get_material_by_id(data.get("edit_material_id"))
+        total_pages = len(parse_material_content(material.get("content", "[]"))) if material else 0
+
+    if start_idx > end_idx or start_idx < 1 or (total_pages > 0 and end_idx > total_pages):
+        return await message.answer(
+            f"❌ Некоректний діапазон. Сторінки мають бути в межах від <b>1</b> до <b>{total_pages}</b>, і перше число не більше другого."
+        )
         
     await state.update_data(replace_start=start_idx - 1, replace_end=end_idx, replace_array=[]) # 0-based for start, end is exclusive for slicing
     
@@ -4820,17 +4899,22 @@ async def developer_process_replace_range(message: Message, state: FSMContext):
         [InlineKeyboardButton(text="✅ ГОТОВО (Зберегти)", callback_data="dev_rep_array_done")],
         [InlineKeyboardButton(text="❌ Скасувати", callback_data="dev_mat_menu_back")]
     ])
-    await message.answer(f"📚 <b>Режим заміни: Масив сторінок</b>\n\nНадсилайте нові сторінки по черзі, щоб замінити сторінки з {start_idx} по {end_idx}. Коли закінчите, натисніть <b>ГОТОВО</b>.", reply_markup=kb)
+    await message.answer(
+        f"📚 <b>Режим заміни: Масив сторінок</b>\n\n"
+        f"Надсилайте нові сторінки по черзі, щоб замінити сторінки з <b>{start_idx}</b> по <b>{end_idx}</b>.\n"
+        f"Якщо нових сторінок буде більше або менше, наступні сторінки автоматично посунуться.\n"
+        f"Коли закінчите, натисніть <b>ГОТОВО</b>.",
+        reply_markup=kb
+    )
     await state.set_state(DeveloperStates.waiting_replace_array_content)
 
 async def developer_process_replace_array_content(message: Message, state: FSMContext):
+    new_page = _extract_page_from_message(message)
+    if not new_page:
+        return await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото) — сторінку не додано.")
+
     data = await state.get_data()
     replace_array = data.get("replace_array", [])
-    
-    new_page = {"text": message.caption or message.text or ""}
-    if message.photo:
-        new_page["photo"] = message.photo[-1].file_id
-        
     replace_array.append(new_page)
     await state.update_data(replace_array=replace_array)
     
@@ -4843,12 +4927,18 @@ async def developer_process_replace_array_content(message: Message, state: FSMCo
 async def developer_process_replace_array_done(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     replace_array = data.get("replace_array", [])
+    if not replace_array:
+        return await callback.answer("Ви не додали жодної сторінки для заміни!", show_alert=True)
     
     material_id = data.get("edit_material_id")
     material = await get_material_by_id(material_id)
     if not material:
         await callback.message.answer("❌ Помилка: матеріал не знайдено.")
         return await state.clear()
+
+    role = data.get("edit_role") or material.get("role") or ""
+    day = data.get("edit_day") or material.get("day") or 1
+    await _capture_material_snapshot(state, material_id, role, day, "text")
 
     pages = parse_material_content(material.get("content", "[]"))
     start_idx = data.get("replace_start", 0)
@@ -4857,18 +4947,19 @@ async def developer_process_replace_array_done(callback: CallbackQuery, state: F
     if start_idx > len(pages): start_idx = len(pages)
     if end_idx > len(pages): end_idx = len(pages)
     
-    # Replace slice
+    # Replace slice (shifts remaining pages automatically when len(replace_array) differs)
     pages[start_idx:end_idx] = replace_array
     
     # Save to DB
     new_content_json = json.dumps(pages, ensure_ascii=False)
     await update_material_content(material_id, new_content_json)
     
-    await callback.message.answer(f"✅ Успішно замінено діапазон на {len(replace_array)} нових сторінок!")
+    await callback.message.answer(f"✅ Успішно замінено діапазон на {len(replace_array)} нових сторінок (усього в дні: {len(pages)} стор.)!")
     
-    role = data.get("edit_role") or material.get("role") or ""
-    day = data.get("edit_day") or material.get("day") or 1
-    change_items = [{**p, "change_type": "modified"} for p in replace_array]
+    change_items = [
+        {**p, "change_type": "modified", "material_page_idx": start_idx + i}
+        for i, p in enumerate(replace_array)
+    ]
     await _prompt_material_change_announcement(
         callback.message,
         callback.from_user.id,
@@ -4880,6 +4971,141 @@ async def developer_process_replace_array_done(callback: CallbackQuery, state: F
         back_callback="dev_mat_type|text",
         use_edit=True,
     )
+    await callback.answer()
+
+
+async def developer_material_replace_all_start(callback: CallbackQuery, state: FSMContext):
+    """Запускає повну заміну всього навчання в обраному дні."""
+    if not await _ensure_developer(callback):
+        return
+    if await is_observer_user(callback.from_user.id) or await is_territorial_user(callback.from_user.id):
+        await callback.answer("⛔️ У вас режим перегляду (тільки читання).", show_alert=True)
+        return
+
+    data = await state.get_data()
+    role = data.get("edit_role", "")
+    day = data.get("edit_day", 1)
+    material_id = data.get("edit_material_id")
+    material = await get_material_by_id(material_id) if material_id else None
+    old_count = len(parse_material_content(material.get("content", "[]"))) if material else 0
+
+    await state.update_data(replace_all_parts=[], replace_all_msg_id=None)
+    await state.set_state(DeveloperStates.waiting_replace_all_parts)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ ГОТОВО (Зберегти)", callback_data="dev_rep_all_done")],
+        [InlineKeyboardButton(text="❌ Скасувати", callback_data="dev_mat_menu_back")],
+    ])
+    await _edit_or_answer(
+        callback.message,
+        f"🗑 <b>Заміна всього навчання</b>\n\n"
+        f"Посада: <b>{role}</b>\n"
+        f"День: <b>{day}</b>\n"
+        f"Поточних сторінок (буде видалено): <b>{old_count}</b>\n\n"
+        f"Надсилайте нові сторінки (текст або фото з підписом) по черзі.\n"
+        f"Коли закінчите — натисніть <b>✅ ГОТОВО (Зберегти)</b> або напишіть <b>Готово</b>.",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+async def _finalize_replace_all(message_or_cb_msg: Message, admin_id: int, state: FSMContext, *, use_edit: bool) -> bool:
+    """Зберігає повну заміну матеріалів дня та викликає запит оголошення."""
+    data = await state.get_data()
+    replace_all_parts = data.get("replace_all_parts", [])
+    if not replace_all_parts:
+        return False
+
+    role = data.get("edit_role", "")
+    day = data.get("edit_day", 1)
+    material_id = data.get("edit_material_id")
+
+    await _capture_material_snapshot(state, material_id, role, day, "text")
+
+    new_content_json = json.dumps(replace_all_parts, ensure_ascii=False)
+    if material_id:
+        await update_material_content(material_id, new_content_json)
+        saved_id = material_id
+    else:
+        saved_id = await add_or_update_material(
+            role=role,
+            day=day,
+            content_type="text",
+            title=f"День {day} — Текст",
+            content=new_content_json,
+            resource_url=None,
+            order_index=0,
+        )
+        await state.update_data(edit_material_id=saved_id)
+    await state.update_data(ann_target_material_id=saved_id)
+
+    confirm_msg_id = data.get("replace_all_msg_id")
+    if confirm_msg_id:
+        try:
+            await message_or_cb_msg.bot.delete_message(chat_id=message_or_cb_msg.chat.id, message_id=confirm_msg_id)
+        except Exception:
+            pass
+
+    await message_or_cb_msg.answer(
+        f"✅ <b>Все навчання в дні {day} замінено!</b>\nНових сторінок: <b>{len(replace_all_parts)}</b>."
+    )
+    change_items = [
+        {**p, "change_type": "modified", "material_page_idx": i}
+        for i, p in enumerate(replace_all_parts)
+    ]
+    await _prompt_material_change_announcement(
+        message_or_cb_msg,
+        admin_id,
+        state,
+        role=role,
+        day=day,
+        content_type="text",
+        change_items=change_items,
+        back_callback="dev_mat_type|text",
+        use_edit=False,
+    )
+    return True
+
+
+async def developer_process_replace_all_parts(message: Message, state: FSMContext):
+    """Збирає нові сторінки для повної заміни навчання в дні."""
+    raw_text = (message.text or message.caption or "").strip()
+    if raw_text.lower().rstrip(".! ") == "готово" and not message.photo:
+        ok = await _finalize_replace_all(message, message.from_user.id, state, use_edit=False)
+        if not ok:
+            await message.answer("❌ Ви не надіслали жодної сторінки. Надішліть хоча б одну або скасуйте заміну.")
+        return
+
+    page = _extract_page_from_message(message)
+    if not page:
+        await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото) — сторінку не додано.")
+        return
+
+    data = await state.get_data()
+    parts = data.get("replace_all_parts", [])
+    parts.append(page)
+    await state.update_data(replace_all_parts=parts)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ ГОТОВО (Зберегти)", callback_data="dev_rep_all_done")],
+        [InlineKeyboardButton(text="❌ Скасувати", callback_data="dev_mat_menu_back")],
+    ])
+    status_text = f"✅ Отримано сторінок для повної заміни: <b>{len(parts)}</b>.\nНадсилайте наступну або натисніть <b>ГОТОВО</b>."
+    msg_id = data.get("replace_all_msg_id")
+    if msg_id:
+        try:
+            await message.bot.edit_message_text(chat_id=message.chat.id, message_id=msg_id, text=status_text, reply_markup=kb)
+            return
+        except TelegramBadRequest:
+            pass
+    sent = await message.answer(status_text, reply_markup=kb)
+    await state.update_data(replace_all_msg_id=sent.message_id)
+
+
+async def developer_process_replace_all_done(callback: CallbackQuery, state: FSMContext):
+    ok = await _finalize_replace_all(callback.message, callback.from_user.id, state, use_edit=True)
+    if not ok:
+        return await callback.answer("Ви не додали жодної сторінки!", show_alert=True)
     await callback.answer()
 
 
@@ -4914,8 +5140,12 @@ async def _prompt_material_change_announcement(
     norm_items = []
     for raw in (change_items or []):
         item = normalize_change_page(raw, default_day=day, default_change_type="modified")
+        if not (item.get("text") or "").strip() and not item.get("photo") and not item.get("video"):
+            continue
         item["day"] = int(raw.get("day", day)) if isinstance(raw, dict) else day
         item["source_type"] = str(raw.get("source_type") or content_type) if isinstance(raw, dict) else content_type
+        if isinstance(raw, dict) and raw.get("material_page_idx") is not None:
+            item["material_page_idx"] = int(raw["material_page_idx"])
         norm_items.append(item)
 
     if not norm_items:
@@ -4953,6 +5183,7 @@ async def _prompt_material_change_announcement(
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👀 Попередній перегляд", callback_data="dev_notify_preview:0")],
         [InlineKeyboardButton(text="📢 Оголосити зараз", callback_data="dev_notify:now")],
         [InlineKeyboardButton(text="📥 Обʼєднати з наступним", callback_data="dev_notify:merge")],
         [InlineKeyboardButton(text="🔇 Не оголошувати", callback_data="dev_notify:none")],
@@ -4962,6 +5193,229 @@ async def _prompt_material_change_announcement(
         await _replace_with_text(target_message, prompt_text, reply_markup=kb)
     else:
         await target_message.answer(prompt_text, reply_markup=kb, parse_mode="HTML")
+
+
+async def _render_notify_preview_page(
+    target_message: Message,
+    state: FSMContext,
+    page_idx: int,
+    *,
+    use_edit: bool = True,
+) -> None:
+    """Рендерить інтерактивний попередній перегляд сторінок змін із кнопками Оголосити / Змінити / Скасувати."""
+    from bot.services.wave_broadcaster import edit_or_replace_change_page, normalize_change_pages, send_change_page
+
+    data = await state.get_data()
+    role = data.get("ann_role") or ""
+    day = data.get("ann_day") or 1
+    content_type = data.get("ann_content_type") or "text"
+    items = normalize_change_pages(data.get("ann_current_items") or [], default_day=day)
+    total_pages = len(items)
+    idx = max(0, min(page_idx, total_pages - 1))
+
+    kb_rows = []
+    if total_pages > 1:
+        nav_row = []
+        if idx > 0:
+            nav_row.append(InlineKeyboardButton(text="⬅️", callback_data=f"dev_notify_preview:{idx - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"📄 {idx + 1}/{total_pages}", callback_data="ignore"))
+        if idx < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="➡️", callback_data=f"dev_notify_preview:{idx + 1}"))
+        kb_rows.append(nav_row)
+
+    kb_rows.append([InlineKeyboardButton(text="📢 Оголосити", callback_data="dev_notify:now")])
+    if content_type == "text":
+        kb_rows.append([InlineKeyboardButton(text="✏️ Змінити сторінку", callback_data=f"dev_notify_edit_page:{idx}")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ Скасувати зміни", callback_data="dev_notify_revert")])
+    kb_rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="dev_notify_preview_back")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    await state.set_state(DeveloperStates.waiting_announce_decision)
+    if use_edit:
+        await edit_or_replace_change_page(
+            target_message,
+            role=role,
+            default_day=day,
+            pages=items,
+            page_idx=idx,
+            reply_markup=kb,
+            header_title="👀 <b>ПОПЕРЕДНІЙ ПЕРЕГЛЯД ЗМІН</b>",
+        )
+    else:
+        await send_change_page(
+            target_message.bot,
+            target_message.chat.id,
+            role=role,
+            default_day=day,
+            pages=items,
+            page_idx=idx,
+            reply_markup=kb,
+            header_title="👀 <b>ПОПЕРЕДНІЙ ПЕРЕГЛЯД ЗМІН</b>",
+        )
+
+
+async def developer_notify_preview_page(callback: CallbackQuery, state: FSMContext):
+    """Перемикає або відкриває попередній перегляд змін на екрані рішення про оголошення."""
+    if not await _ensure_developer(callback):
+        return
+    try:
+        page_idx = int(callback.data.split(":")[1])
+    except (IndexError, ValueError):
+        page_idx = 0
+    await _render_notify_preview_page(callback.message, state, page_idx)
+    await callback.answer()
+
+
+async def developer_notify_preview_back(callback: CallbackQuery, state: FSMContext):
+    """Повертає з попереднього перегляду на екран вибору «Оголошуємо зміну навчальних матеріалів?»."""
+    if not await _ensure_developer(callback):
+        return
+    data = await state.get_data()
+    await _prompt_material_change_announcement(
+        callback.message,
+        callback.from_user.id,
+        state,
+        role=data.get("ann_role") or "",
+        day=data.get("ann_day") or 1,
+        content_type=data.get("ann_content_type") or "text",
+        change_items=data.get("ann_current_items") or [],
+        back_callback=data.get("ann_back_callback") or "dev_materials_menu",
+        use_edit=True,
+    )
+    await callback.answer()
+
+
+async def developer_notify_edit_page_start(callback: CallbackQuery, state: FSMContext):
+    """Запитує новий текст або фото для поточної сторінки у попередньому перегляді."""
+    if not await _ensure_developer(callback):
+        return
+    try:
+        page_idx = int(callback.data.split(":")[1])
+    except (IndexError, ValueError):
+        page_idx = 0
+
+    data = await state.get_data()
+    items = data.get("ann_current_items") or []
+    total_pages = len(items)
+    if not (0 <= page_idx < total_pages):
+        return await callback.answer("Сторінку не знайдено.", show_alert=True)
+
+    await state.update_data(notify_edit_page_idx=page_idx)
+    await state.set_state(DeveloperStates.waiting_preview_page_edit)
+
+    cur_text = (items[page_idx].get("text") or "").strip()
+    preview_snip = html.escape(cur_text[:300]) + ("..." if len(cur_text) > 300 else "")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Скасувати", callback_data=f"dev_notify_preview:{page_idx}")]
+    ])
+    await _replace_with_text(
+        callback.message,
+        f"✏️ <b>Редагування сторінки {page_idx + 1}/{total_pages}</b>\n\n"
+        + (f"<b>Поточний текст:</b>\n<i>{preview_snip}</i>\n\n" if preview_snip else "")
+        + "Надішліть новий текст або фото з підписом для заміни цієї сторінки:",
+        reply_markup=kb,
+    )
+    await callback.answer()
+
+
+async def developer_notify_edit_page_process(message: Message, state: FSMContext):
+    """Оновлює сторінку як у попередньому перегляді змін, так і в матеріалі в БД."""
+    new_page = _extract_page_from_message(message)
+    if not new_page:
+        await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото). Надішліть текст або фото з підписом.")
+        return
+
+    data = await state.get_data()
+    page_idx = int(data.get("notify_edit_page_idx", 0))
+    items = [dict(x) for x in (data.get("ann_current_items") or [])]
+    if not (0 <= page_idx < len(items)):
+        await message.answer("❌ Сторінку для редагування не знайдено.")
+        await state.set_state(DeveloperStates.waiting_announce_decision)
+        return
+
+    edited_item = items[page_idx]
+    edited_item["text"] = new_page["text"]
+    if "photo" in new_page:
+        edited_item["photo"] = new_page["photo"]
+    else:
+        edited_item.pop("photo", None)
+    items[page_idx] = edited_item
+
+    # Синхронізуємо зміну з таблицею materials у БД, якщо сторінка належить текстовому матеріалу
+    content_type = data.get("ann_content_type") or "text"
+    mat_id = (
+        data.get("ann_target_material_id")
+        or data.get("edit_material_id")
+        or (data.get("ann_prev_snapshot") or {}).get("material_id")
+    )
+    if content_type == "text" and mat_id:
+        mat = await get_material_by_id(mat_id)
+        if mat:
+            db_pages = parse_material_content(mat.get("content", "[]"))
+            target_db_idx = edited_item.get("material_page_idx")
+            if target_db_idx is None and len(items) == len(db_pages):
+                target_db_idx = page_idx
+            if target_db_idx is not None and 0 <= int(target_db_idx) < len(db_pages):
+                db_page = dict(db_pages[int(target_db_idx)])
+                db_page["text"] = new_page["text"]
+                if "photo" in new_page:
+                    db_page["photo"] = new_page["photo"]
+                else:
+                    db_page.pop("photo", None)
+                db_pages[int(target_db_idx)] = db_page
+                await update_material_content(mat_id, json.dumps(db_pages, ensure_ascii=False))
+
+    await state.update_data(ann_current_items=items)
+    await state.set_state(DeveloperStates.waiting_announce_decision)
+    await message.answer(f"✅ Сторінку {page_idx + 1} оновлено!")
+    await _render_notify_preview_page(message, state, page_idx, use_edit=False)
+
+
+async def developer_notify_revert(callback: CallbackQuery, state: FSMContext):
+    """Повністю скасовує щойно внесені зміни в БД та повертає попередній стан матеріалу."""
+    if not await _ensure_developer(callback):
+        return
+    data = await state.get_data()
+    snap = data.get("ann_prev_snapshot")
+    back_cb = data.get("ann_back_callback") or "dev_materials_menu"
+    role = data.get("ann_role") or (snap.get("role") if snap else "") or ""
+    day = data.get("ann_day") or (snap.get("day") if snap else 1) or 1
+
+    reverted = False
+    if snap:
+        if snap.get("existed") and snap.get("material_id"):
+            if snap.get("content_type") == "video":
+                await update_material_resource_url(snap["material_id"], snap.get("resource_url") or "")
+            else:
+                await update_material_content(snap["material_id"], snap.get("content") or "")
+            reverted = True
+        else:
+            del_id = data.get("ann_target_material_id") or snap.get("material_id")
+            if not del_id and role:
+                mat = await get_material_by_role_day_type(role, day, snap.get("content_type") or "text")
+                del_id = mat["id"] if mat else None
+            if del_id:
+                await delete_material_by_id(del_id)
+                reverted = True
+
+    await state.update_data(
+        ann_current_items=[],
+        ann_prev_snapshot=None,
+        ann_target_material_id=None,
+    )
+    await state.set_state(None)
+
+    status_msg = (
+        "↩️ <b>Зміни повністю скасовано!</b>\n\nПопередній стан навчального матеріалу відновлено."
+        if reverted
+        else "⚠️ <b>Не вдалося знайти знімок попереднього стану.</b>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Повернутись до матеріалу", callback_data=back_cb)],
+        [InlineKeyboardButton(text="🏠 До Панелі Адміністратора", callback_data="developer_menu")],
+    ])
+    await _replace_with_text(callback.message, status_msg, reply_markup=kb)
+    await callback.answer("Зміни скасовано" if reverted else "Знімок відсутній")
 
 
 async def _show_announce_mode_screen(message: Message, state: FSMContext, *, use_edit: bool = True) -> None:
@@ -5019,7 +5473,8 @@ async def _show_announce_confirm_screen(message: Message, state: FSMContext, *, 
         f"   • Працівники: {stats['workers']}\n"
         f"   • Стажери: {stats['interns']}\n"
         f"   • Керівники: {stats['managers']}\n"
-        f"   • Територіали напрямку: {stats['territorials']}\n\n"
+        f"   • Територіали напрямку: {stats['territorials']}\n"
+        f"   • Адміністратори: {stats.get('admins', 0)}\n\n"
         f"🌊 <b>Хвиль: {waves}</b> (по 40 осіб кожні 4 хв"
         + (f", ~{est_minutes} хв до завершення" if est_minutes > 0 else ", 1 хвиля одразу")
         + ")\n"
@@ -5443,6 +5898,8 @@ async def developer_material_delete_confirm(callback: CallbackQuery, state: FSMC
     pages = parse_material_content(material.get("content", "[]"))
     
     if 0 <= page < len(pages):
+        role = material.get("role") or (await state.get_data()).get("edit_role") or ""
+        await _capture_material_snapshot(state, material_id, role, day, ctype)
         removed_page = pages.pop(page)
         
         # Save updated content
@@ -5558,7 +6015,9 @@ async def developer_process_fix_page(message: Message, state: FSMContext):
         if not message.photo:
             await message.answer("Будь ласка, надішліть фото для заміни.")
             return
-        
+
+        role_snap = data.get("edit_role") or data.get("edit_photo_role") or ""
+        await _capture_material_snapshot(state, material_id, role_snap, day, ctype)
         if 0 <= page < len(pages):
             pages[page]["photo"] = message.photo[-1].file_id
             
@@ -5573,7 +6032,13 @@ async def developer_process_fix_page(message: Message, state: FSMContext):
     else:
         # Text content logic
         input_text = message.caption if message.caption is not None else message.text
-        
+        if (input_text is None or not input_text.strip()) and not message.photo:
+            await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото).")
+            return
+
+        role_snap = data.get("edit_role") or ""
+        await _capture_material_snapshot(state, material_id, role_snap, day, ctype)
+
         if 0 <= page < len(pages):
             if input_text is not None:
                  pages[page]["text"] = input_text
@@ -5606,6 +6071,7 @@ async def developer_process_fix_page(message: Message, state: FSMContext):
     role = (mat_obj.get("role") if mat_obj else None) or data.get("edit_role") or data.get("edit_photo_role") or ""
     fixed_item = dict(page_data)
     fixed_item["change_type"] = "modified"
+    fixed_item["material_page_idx"] = page
     await _prompt_material_change_announcement(
         message,
         message.from_user.id,
@@ -5661,6 +6127,8 @@ def _get_dev_pagination_keyboard(current_page, total_pages, material_id, day, co
     if current_page == total_pages - 1:
         if not is_observer:
             buttons.append([InlineKeyboardButton(text="➕ Додати навчання", callback_data=f"dev_mat_edit|{content_type}")])
+            if content_type == "text":
+                buttons.append([InlineKeyboardButton(text="🗑 Замінити все навчання", callback_data=f"dev_mat_replace_all|{content_type}")])
         buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
     elif is_observer:
         buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
@@ -5979,7 +6447,7 @@ async def developer_process_material_parts(message: Message, state: FSMContext):
     """Collects multiple messages for material content until 'Готово' is received."""
     raw_text = (message.text or message.caption or "").strip()
     # Cleaner check for 'готово' (handles dots, spaces, case)
-    is_done = raw_text.lower().rstrip('.! ') == 'готово'
+    is_done = (raw_text.lower().rstrip('.! ') == 'готово') and not message.photo
     
     data = await state.get_data()
     material_parts = data.get("material_parts", [])
@@ -6001,11 +6469,11 @@ async def developer_process_material_parts(message: Message, state: FSMContext):
         full_content = json.dumps(material_parts, ensure_ascii=False)
         await _finalize_material_update(message, state, full_content)
     else:
-        # Store as object with text and optional photo
-        page = {"text": raw_text}
-        if message.photo:
-            page["photo"] = message.photo[-1].file_id
-            
+        page = _extract_page_from_message(message)
+        if not page:
+            await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото) — сторінку не додано.")
+            return
+
         material_parts.append(page)
         await state.update_data(material_parts=material_parts)
 
@@ -6056,7 +6524,7 @@ async def _finalize_material_update(message: Message, state: FSMContext, new_con
         )
         parts = parse_material_content(new_content)
         ch_type = "modified" if was_existing else "added"
-        change_items = [{**p, "change_type": ch_type} for p in parts]
+        change_items = [{**p, "change_type": ch_type, "material_page_idx": i} for i, p in enumerate(parts)]
         await _prompt_material_change_announcement(
             message,
             message.from_user.id,
@@ -7108,11 +7576,13 @@ async def _save_pending_material(state: FSMContext) -> tuple[bool, str, str, int
     material_id = data.get("pending_material_id") or data.get("edit_photo_material_id") or data.get("edit_video_material_id")
     
     try:
+        await _capture_material_snapshot(state, material_id, role, day, content_type)
+        saved_id = material_id
         if content_type == "text":
             if material_id:
                 await update_material_content(material_id, content)
             else:
-                await add_or_update_material(
+                saved_id = await add_or_update_material(
                     role=role,
                     day=day,
                     content_type="text",
@@ -7125,7 +7595,7 @@ async def _save_pending_material(state: FSMContext) -> tuple[bool, str, str, int
             if material_id:
                 await update_material_resource_url(material_id, content)
             else:
-                await add_or_update_material(
+                saved_id = await add_or_update_material(
                     role=role,
                     day=day,
                     content_type="video",
@@ -7140,7 +7610,7 @@ async def _save_pending_material(state: FSMContext) -> tuple[bool, str, str, int
                 await update_material_content(material_id, content)
                 await update_material_resource_url(material_id, None) # Clear URL for uploaded files
             else:
-                await add_or_update_material(
+                saved_id = await add_or_update_material(
                     role=role,
                     day=day,
                     content_type="video_files",
@@ -7154,7 +7624,7 @@ async def _save_pending_material(state: FSMContext) -> tuple[bool, str, str, int
                 await update_material_content(material_id, content)
                 await update_material_resource_url(material_id, None)
             else:
-                await add_or_update_material(
+                saved_id = await add_or_update_material(
                     role=role,
                     day=day,
                     content_type="photo_files",
@@ -7163,6 +7633,11 @@ async def _save_pending_material(state: FSMContext) -> tuple[bool, str, str, int
                     resource_url=None,
                     order_index=0,
                 )
+        if saved_id:
+            update_fields = {"ann_target_material_id": saved_id}
+            if content_type == "text":
+                update_fields["edit_material_id"] = saved_id
+            await state.update_data(**update_fields)
         
         # Schedule the embeddings build to run in the background.
         logger.info("Material saved, scheduling embeddings build.")
@@ -13568,6 +14043,17 @@ def register_developer_menu_handlers(dp: Dispatcher):
     dp.message.register(developer_process_replace_range, DeveloperStates.waiting_replace_range)
     dp.message.register(developer_process_replace_array_content, DeveloperStates.waiting_replace_array_content)
     dp.callback_query.register(developer_process_replace_array_done, lambda c: c.data == "dev_rep_array_done")
+
+    dp.callback_query.register(developer_material_replace_all_start, lambda c: c.data and c.data.startswith("dev_mat_replace_all|"))
+    dp.message.register(developer_process_replace_all_parts, DeveloperStates.waiting_replace_all_parts)
+    dp.callback_query.register(developer_process_replace_all_done, lambda c: c.data == "dev_rep_all_done")
+
+    dp.callback_query.register(developer_notify_preview_page, lambda c: c.data and c.data.startswith("dev_notify_preview:"))
+    dp.callback_query.register(developer_notify_preview_back, lambda c: c.data == "dev_notify_preview_back")
+    dp.callback_query.register(developer_notify_edit_page_start, lambda c: c.data and c.data.startswith("dev_notify_edit_page:"))
+    dp.message.register(developer_notify_edit_page_process, DeveloperStates.waiting_preview_page_edit)
+    dp.callback_query.register(developer_notify_revert, lambda c: c.data == "dev_notify_revert")
+
     dp.callback_query.register(developer_process_notify_decision, lambda c: c.data and c.data.startswith("dev_notify:"))
     dp.callback_query.register(developer_draft_announce, lambda c: c.data == "dev_draft_announce")
     dp.callback_query.register(developer_draft_clear, lambda c: c.data == "dev_draft_clear")

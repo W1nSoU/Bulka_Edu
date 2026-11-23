@@ -86,9 +86,20 @@ async def create_material_change_event(
         return cursor.lastrowid
 
 
+def _normalize_direction(val: Optional[str]) -> str:
+    """Приводить напрямок посади/територіала до канонічного вигляду ('ТЗ', 'ВВ', 'РЦ', 'ОФІС')."""
+    raw = (val or "").strip().upper()
+    if not raw or raw in ("ТТ", "ТЗ", "ТОРГОВИЙ ЗАЛ", "ТОРГОВА ТОЧКА"):
+        return "ТЗ"
+    if raw in ("ВВ", "ВЛАСНЕ ВИРОБНИЦТВО"):
+        return "ВВ"
+    return raw
+
+
 async def _collect_recipients_for_role(role: str) -> List[Dict[str, Any]]:
     """
-    Збирає активних користувачів цільової посади, керівників компанії та територіалів відповідного напрямку.
+    Збирає активних користувачів цільової посади, керівників компанії,
+    територіалів відповідного напрямку (ТЗ/ТТ, ВВ, РЦ, ОФІС) та адміністраторів.
     Наглядачі гарантовано виключаються зі списку отримувачів.
     """
     recipients_data: List[Dict[str, Any]] = []
@@ -169,10 +180,10 @@ async def _collect_recipients_for_role(role: str) -> List[Dict[str, Any]]:
     except Exception as e:
         print(f"Помилка завантаження керівників: {e}")
 
-    # 3. Отримуємо територіалів відповідного напрямку (ТЗ / ВВ) з managers.db
+    # 3. Отримуємо територіалів з точним збігом напрямку (ТЗ/ТТ, ВВ, РЦ, ОФІС) з managers.db
     try:
         from database.positions import get_position_direction
-        pos_direction = await get_position_direction(role)
+        pos_direction = _normalize_direction(await get_position_direction(role))
     except Exception as e:
         print(f"Помилка визначення напрямку посади {role}: {e}")
         pos_direction = "ТЗ"
@@ -191,9 +202,8 @@ async def _collect_recipients_for_role(role: str) -> List[Dict[str, Any]]:
                     uid = row['uid']
                     if not uid or uid in seen_user_ids or uid in excluded_user_ids:
                         continue
-                    t_type = (row['territorial_type'] or '').strip().upper()
-                    # Якщо у територіала зазначений напрямок, порівнюємо з напрямком посади
-                    if t_type and t_type != pos_direction:
+                    t_type = _normalize_direction(row['territorial_type'])
+                    if t_type != pos_direction:
                         continue
                     seen_user_ids.add(uid)
                     recipients_data.append({
@@ -205,6 +215,85 @@ async def _collect_recipients_for_role(role: str) -> List[Dict[str, Any]]:
     except Exception as e:
         print(f"Помилка завантаження територіалів: {e}")
 
+    # 4. Отримуємо всіх активних Адміністраторів та Developer (включно з тим, хто вносить зміни)
+    try:
+        async with aiosqlite.connect(MANAGERS_DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                '''
+                SELECT uid, city
+                FROM managers
+                WHERE process IN ('Адміністратор', 'Developer') AND (status IS NULL OR status != 'fired')
+                '''
+            ) as cursor:
+                async for row in cursor:
+                    uid = row['uid']
+                    if not uid or uid in seen_user_ids or uid in excluded_user_ids:
+                        continue
+                    seen_user_ids.add(uid)
+                    recipients_data.append({
+                        'user_id': uid,
+                        'role_type': 'адміністратор',
+                        'shop': 'Адміністрація',
+                        'city': row['city'] or 'Не вказано'
+                    })
+    except Exception as e:
+        print(f"Помилка завантаження адміністраторів з managers.db: {e}")
+
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                '''
+                SELECT user_id, city
+                FROM users
+                WHERE role IN ('Адміністратор', 'Developer')
+                '''
+            ) as cursor:
+                async for row in cursor:
+                    uid = row['user_id']
+                    if not uid or uid in seen_user_ids or uid in excluded_user_ids:
+                        continue
+                    seen_user_ids.add(uid)
+                    recipients_data.append({
+                        'user_id': uid,
+                        'role_type': 'адміністратор',
+                        'shop': 'Адміністрація',
+                        'city': row['city'] or 'Не вказано'
+                    })
+            try:
+                async with db.execute(
+                    "SELECT user_id FROM hr_users WHERE role IN ('Адміністратор', 'Developer')"
+                ) as hr_cursor:
+                    async for row in hr_cursor:
+                        uid = row['user_id']
+                        if not uid or uid in seen_user_ids or uid in excluded_user_ids:
+                            continue
+                        seen_user_ids.add(uid)
+                        recipients_data.append({
+                            'user_id': uid,
+                            'role_type': 'адміністратор',
+                            'shop': 'Адміністрація',
+                            'city': 'Не вказано'
+                        })
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"Помилка завантаження адміністраторів з users.db: {e}")
+
+    try:
+        from bot.config import MAIN_DEVELOPER_ID
+        if MAIN_DEVELOPER_ID and MAIN_DEVELOPER_ID > 0 and MAIN_DEVELOPER_ID not in seen_user_ids and MAIN_DEVELOPER_ID not in excluded_user_ids:
+            seen_user_ids.add(MAIN_DEVELOPER_ID)
+            recipients_data.append({
+                'user_id': MAIN_DEVELOPER_ID,
+                'role_type': 'адміністратор',
+                'shop': 'Адміністрація',
+                'city': 'Не вказано'
+            })
+    except Exception:
+        pass
+
     return recipients_data
 
 
@@ -215,6 +304,7 @@ async def get_recipients_preview_stats(role: str) -> Dict[str, int]:
     interns = sum(1 for r in recipients if r['role_type'] == 'стажер')
     managers = sum(1 for r in recipients if r['role_type'] == 'керівник')
     territorials = sum(1 for r in recipients if r['role_type'] == 'територіал')
+    admins = sum(1 for r in recipients if r['role_type'] == 'адміністратор')
     total = len(recipients)
     waves = max(1, (total + WAVE_BATCH_SIZE - 1) // WAVE_BATCH_SIZE) if total > 0 else 0
     return {
@@ -223,6 +313,7 @@ async def get_recipients_preview_stats(role: str) -> Dict[str, int]:
         'interns': interns,
         'managers': managers,
         'territorials': territorials,
+        'admins': admins,
         'waves': waves,
     }
 
@@ -744,7 +835,7 @@ async def get_event_shops_summary(event_id: int) -> List[Dict[str, Any]]:
     GROUP BY shop
     ORDER BY 
         CASE 
-            WHEN shop LIKE 'Всі магазини%' THEN 1
+            WHEN shop LIKE 'Всі магазини%' OR shop = 'Адміністрація' THEN 1
             ELSE 0
         END ASC,
         shop ASC
@@ -777,7 +868,8 @@ async def get_event_all_shop_users(event_id: int, shop: str) -> List[Dict[str, A
                 WHEN 'працівник' THEN 2
                 WHEN 'стажер' THEN 3
                 WHEN 'територіал' THEN 4
-                ELSE 5
+                WHEN 'адміністратор' THEN 5
+                ELSE 6
             END ASC,
             acknowledged_at DESC,
             id ASC

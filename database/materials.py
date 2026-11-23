@@ -251,6 +251,14 @@ async def update_material_content(material_id: int, content: str) -> bool:
         return True
 
 
+async def delete_material_by_id(material_id: int) -> bool:
+    """Видаляє запис матеріалу за його ID (для відкату новостворених змін)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("DELETE FROM materials WHERE id = ?", (material_id,))
+        await db.commit()
+        return cursor.rowcount > 0
+
+
 async def update_material_summary(material_id: int, summary: str) -> bool:
     """Зберігає згенероване ШІ коротке резюме/паспорт матеріалу."""
     async with aiosqlite.connect(DB_PATH) as db:

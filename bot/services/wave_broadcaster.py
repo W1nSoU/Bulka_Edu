@@ -84,6 +84,11 @@ def normalize_change_page(
             page["video"] = str(raw_page["video"])
         if raw_page.get("comment"):
             page["comment"] = str(raw_page["comment"])
+        if raw_page.get("material_page_idx") is not None:
+            try:
+                page["material_page_idx"] = int(raw_page["material_page_idx"])
+            except (TypeError, ValueError):
+                pass
         return page
 
     # Legacy string page
@@ -117,10 +122,17 @@ def normalize_change_pages(
     if not isinstance(parsed, list) or not parsed:
         parsed = [fallback_text]
 
-    return [
+    normalized = [
         normalize_change_page(p, default_day=default_day, default_change_type=default_change_type)
         for p in parsed
     ]
+    non_empty = [
+        p for p in normalized
+        if (p.get("text") or "").strip() or p.get("photo") or p.get("video")
+    ]
+    if not non_empty:
+        return [normalize_change_page(fallback_text, default_day=default_day, default_change_type=default_change_type)]
+    return non_empty
 
 
 def summarize_change_pages(pages: List[Dict[str, Any]]) -> str:
