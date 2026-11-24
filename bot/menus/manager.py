@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 from datetime import datetime, timedelta
 import pytz
 
@@ -13,6 +14,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     Message,
     InputMediaPhoto,
+    InputMediaVideo,
     FSInputFile
 )
 from aiogram.fsm.context import FSMContext
@@ -904,45 +906,270 @@ async def manager_training_course_menu(callback: CallbackQuery):
     await _edit_menu_message(callback.message, text, InlineKeyboardMarkup(inline_keyboard=buttons), photo_path=PHOTO_MGR_TRAINING)
     await callback.answer()
 
-async def manager_training_day_view(callback: CallbackQuery):
-    if not await _ensure_manager(callback):
-        return
-    day = int(callback.data.split(":")[1])
-    role = "Керівник"
+def _parse_media_file_list(content: str) -> list[str]:
+    """Parses a JSON array of Telegram file IDs into non-empty strings."""
+    if not content:
+        return []
+    try:
+        parsed = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item).strip() for item in parsed if str(item).strip()]
 
+
+def _parse_text_pages(content: str) -> list[dict]:
+    """Parses text material content and filters out completely empty pages."""
+    if not content:
+        return []
+    from bot.handlers import parse_material_content
+
+    pages = parse_material_content(content)
+    return [
+        p for p in pages
+        if (p.get("text") or "").strip() or p.get("photo")
+    ]
+
+
+def _summarize_material_item(material: dict) -> tuple[str, str, int]:
+    """Returns (icon, count_label, item_count) for a day overview material row."""
+    m_type = material.get("content_type") or ""
+    content = material.get("content") or ""
+    url = (material.get("resource_url") or "").strip()
+
+    if m_type == "text":
+        count = len(_parse_text_pages(content))
+        return ("📖", f"{count} стор.", count)
+    if m_type == "photo_files":
+        count = len(_parse_media_file_list(content))
+        return ("🖼", f"{count} фото", count)
+    if m_type == "video_files":
+        count = len(_parse_media_file_list(content))
+        return ("🎬", f"{count} відео", count)
+    if m_type == "video":
+        has_link = bool(url or content.strip())
+        return ("🎬", "посилання" if has_link else "порожньо", 1 if has_link else 0)
+    return ("📄", "матеріал", 1)
+
+
+def _truncate_button_title(title: str, max_len: int = 36) -> str:
+    clean = (title or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
+def _build_manager_material_keyboard(
+    scope: str,
+    day: int,
+    material_id: int,
+    page: int,
+    total_pages: int,
+    back_to_day_cb: str,
+) -> InlineKeyboardMarkup:
+    buttons = []
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️",
+                    callback_data=f"mgr_mat_read:{scope}:{day}:{material_id}:{page - 1}",
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"{page + 1}/{total_pages}",
+                callback_data="mgr_mat_noop",
+            )
+        )
+        if page < total_pages - 1:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="➡️",
+                    callback_data=f"mgr_mat_read:{scope}:{day}:{material_id}:{page + 1}",
+                )
+            )
+        buttons.append(nav_row)
+
+    buttons.append([InlineKeyboardButton(text="⬅️ До матеріалів дня", callback_data=back_to_day_cb)])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def _delete_message_safely(message: Optional[Message]) -> None:
+    if not message:
+        return
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def _send_or_edit_manager_text_page(
+    message: Optional[Message],
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    *,
+    allow_edit: bool = True,
+) -> None:
+    if not message:
+        return
+    truncated = text[:4000]
+    has_media = bool(
+        getattr(message, "photo", None)
+        or getattr(message, "video", None)
+        or getattr(message, "document", None)
+    )
+    if allow_edit and not has_media and getattr(message, "text", None) is not None:
+        try:
+            await message.edit_text(truncated, reply_markup=reply_markup, parse_mode="HTML")
+            return
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e):
+                return
+            if "can't parse entities" in str(e).lower():
+                try:
+                    await message.edit_text(truncated, reply_markup=reply_markup, parse_mode=None)
+                    return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    if allow_edit:
+        await _delete_message_safely(message)
+    try:
+        await message.answer(truncated, reply_markup=reply_markup, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "can't parse entities" in str(e).lower():
+            await message.answer(truncated, reply_markup=reply_markup, parse_mode=None)
+        else:
+            raise
+
+
+async def _send_or_edit_manager_media_page(
+    message: Optional[Message],
+    media_type: str,
+    file_id: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup,
+) -> None:
+    if not message:
+        return
+    is_photo = media_type == "photo"
+    current_matches = bool(getattr(message, "photo", None)) if is_photo else bool(getattr(message, "video", None))
+
+    if current_matches:
+        media = (
+            InputMediaPhoto(media=file_id, caption=caption, parse_mode="HTML")
+            if is_photo
+            else InputMediaVideo(media=file_id, caption=caption, parse_mode="HTML")
+        )
+        try:
+            await message.edit_media(media=media, reply_markup=reply_markup)
+            return
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e):
+                return
+        except Exception:
+            pass
+
+    await _delete_message_safely(message)
+    send_fn = message.answer_photo if is_photo else message.answer_video
+    media_kw = {"photo": file_id} if is_photo else {"video": file_id}
+    try:
+        await send_fn(**media_kw, caption=caption, reply_markup=reply_markup, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "can't parse entities" in str(e).lower():
+            await send_fn(**media_kw, caption=caption, reply_markup=reply_markup, parse_mode=None)
+        else:
+            raise
+
+
+async def _render_manager_day_materials(
+    callback: CallbackQuery,
+    *,
+    scope: str,
+    role: str,
+    day: int,
+    header: str,
+    empty_text: str,
+    test_text: str,
+    back_buttons: list[list[InlineKeyboardButton]],
+    photo_path: Path,
+) -> None:
+    """Renders a clean day materials summary with clickable buttons instead of raw DB JSON."""
     from database.materials import get_materials_for_day, get_test_by_role_and_day
+
     materials = await get_materials_for_day(role, day)
     test = await get_test_by_role_and_day(role, day)
 
-    lines = [f"🎓 <b>Курс керівника: День {day}</b>\n"]
+    lines = [f"{header}\n"]
+    buttons: list[list[InlineKeyboardButton]] = []
+
     if not materials and not test:
-        lines.append("<i>Для цього дня курсу керівника поки що немає матеріалів.</i>")
+        lines.append(empty_text)
     else:
         if materials:
             for idx, m in enumerate(materials, 1):
                 m_type = m.get("content_type", "матеріал")
                 title = m.get("title") or f"{m_type.capitalize()} #{idx}"
-                content = m.get("content") or ""
-                url = m.get("resource_url")
-                lines.append(f"<b>{idx}. {html.escape(title)}</b> ({m_type})")
-                if content:
-                    lines.append(html.escape(content))
-                if url:
-                    lines.append(f"🔗 Посилання: {html.escape(url)}")
-                lines.append("")
+                icon, count_label, _ = _summarize_material_item(m)
+                lines.append(f"{idx}. {icon} <b>{html.escape(title)}</b> ({html.escape(count_label)})")
+                mat_id = m.get("id")
+                if mat_id is not None:
+                    short_title = _truncate_button_title(title)
+                    buttons.append([
+                        InlineKeyboardButton(
+                            text=f"{icon} {short_title} ({count_label})",
+                            callback_data=f"mgr_mat_read:{scope}:{day}:{mat_id}:0",
+                        )
+                    ])
+            lines.append("\n<i>Оберіть матеріал нижче для перегляду:</i>")
         if test:
-            lines.append("📝 <b>Тест для керівника наявний.</b>")
+            if materials:
+                lines.append("")
+            lines.append(test_text)
 
     text = "\n".join(lines)
     if len(text) > 4000:
-        text = text[:3950] + "\n\n<i>...частину тексту скорочено...</i>"
+        text = text[:3950] + "\n\n<i>...список скорочено...</i>"
 
-    buttons = [
-        [InlineKeyboardButton(text="⬅️ До днів навчання", callback_data="mgr_training_course")],
-        [InlineKeyboardButton(text="📚 Навчання", callback_data="mgr_study_root")]
-    ]
-    await _edit_menu_message(callback.message, text, InlineKeyboardMarkup(inline_keyboard=buttons), photo_path=PHOTO_MGR_TRAINING)
+    buttons.extend(back_buttons)
+    await _edit_menu_message(
+        callback.message,
+        text,
+        InlineKeyboardMarkup(inline_keyboard=buttons),
+        photo_path=photo_path,
+    )
     await callback.answer()
+
+
+async def manager_training_day_view(callback: CallbackQuery):
+    if not await _ensure_manager(callback):
+        return
+    try:
+        day = int(callback.data.split(":")[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некоректний день.", show_alert=True)
+        return
+
+    back_buttons = [
+        [InlineKeyboardButton(text="⬅️ До днів навчання", callback_data="mgr_training_course")],
+        [InlineKeyboardButton(text="📚 Навчання", callback_data="mgr_study_root")],
+    ]
+    await _render_manager_day_materials(
+        callback,
+        scope="tr",
+        role="Керівник",
+        day=day,
+        header=f"🎓 <b>Курс керівника: День {day}</b>",
+        empty_text="<i>Для цього дня курсу керівника поки що немає матеріалів.</i>",
+        test_text="📝 <b>Тест для керівника наявний.</b>",
+        back_buttons=back_buttons,
+        photo_path=PHOTO_MGR_TRAINING,
+    )
 
 async def manager_materials_catalog(callback: CallbackQuery):
     if not await _ensure_manager(callback):
@@ -1008,48 +1235,176 @@ async def manager_materials_role_days(callback: CallbackQuery):
 async def manager_material_view_day(callback: CallbackQuery):
     if not await _ensure_manager(callback):
         return
-    parts = callback.data.split(":")
-    role_idx = int(parts[1])
-    day = int(parts[2])
+    try:
+        parts = callback.data.split(":")
+        role_idx = int(parts[1])
+        day = int(parts[2])
+    except (ValueError, IndexError):
+        await callback.answer("Некоректні параметри.", show_alert=True)
+        return
 
     filtered_roles = await _get_manager_add_roles()
-    if role_idx >= len(filtered_roles):
+    if role_idx < 0 or role_idx >= len(filtered_roles):
         await callback.answer("Роль не знайдено.", show_alert=True)
         return
     role = filtered_roles[role_idx]
 
-    from database.materials import get_materials_for_day, get_test_by_role_and_day
-    materials = await get_materials_for_day(role, day)
-    test = await get_test_by_role_and_day(role, day)
-
-    lines = [f"📖 <b>Матеріали: {role} · День {day}</b>\n"]
-    if not materials and not test:
-        lines.append("<i>Для цього дня поки що немає матеріалів.</i>")
-    else:
-        if materials:
-            for idx, m in enumerate(materials, 1):
-                m_type = m.get("content_type", "матеріал")
-                title = m.get("title") or f"{m_type.capitalize()} #{idx}"
-                content = m.get("content") or ""
-                url = m.get("resource_url")
-                lines.append(f"<b>{idx}. {html.escape(title)}</b> ({m_type})")
-                if content:
-                    lines.append(html.escape(content[:500]) + ("..." if len(content) > 500 else ""))
-                if url:
-                    lines.append(f"🔗 Посилання: {html.escape(url)}")
-                lines.append("")
-        if test:
-            lines.append("📝 <b>Тест доступний:</b> перевірочні запитання наявні.")
-
-    text = "\n".join(lines)
-    if len(text) > 4000:
-        text = text[:3950] + "\n\n<i>...частину тексту скорочено...</i>"
-
-    buttons = [
+    back_buttons = [
         [InlineKeyboardButton(text="⬅️ До днів посади", callback_data=f"mgr_mat_role:{role_idx}")],
-        [InlineKeyboardButton(text="📚 До каталогу посад", callback_data="mgr_materials_catalog")]
+        [InlineKeyboardButton(text="📚 До каталогу посад", callback_data="mgr_materials_catalog")],
     ]
-    await _edit_menu_message(callback.message, text, InlineKeyboardMarkup(inline_keyboard=buttons), photo_path=PHOTO_MGR_MATERIALS)
+    await _render_manager_day_materials(
+        callback,
+        scope=str(role_idx),
+        role=role,
+        day=day,
+        header=f"📖 <b>Матеріали: {html.escape(role)} · День {day}</b>",
+        empty_text="<i>Для цього дня поки що немає матеріалів.</i>",
+        test_text="📝 <b>Тест доступний:</b> перевірочні запитання наявні.",
+        back_buttons=back_buttons,
+        photo_path=PHOTO_MGR_MATERIALS,
+    )
+
+
+async def _resolve_manager_material_scope(scope: str, day: int) -> tuple[Optional[str], str]:
+    if scope == "tr":
+        return "Керівник", f"mgr_tr_day:{day}"
+    try:
+        role_idx = int(scope)
+    except ValueError:
+        return None, "mgr_materials_catalog"
+    filtered_roles = await _get_manager_add_roles()
+    if role_idx < 0 or role_idx >= len(filtered_roles):
+        return None, "mgr_materials_catalog"
+    return filtered_roles[role_idx], f"mgr_mat_view:{role_idx}:{day}"
+
+
+async def manager_material_read_page(callback: CallbackQuery):
+    if not await _ensure_manager(callback):
+        return
+    try:
+        _, scope, day_str, mat_id_str, page_str = callback.data.split(":", 4)
+        day = int(day_str)
+        material_id = int(mat_id_str)
+        page = int(page_str)
+    except (ValueError, IndexError):
+        await callback.answer("Некоректні дані матеріалу.", show_alert=True)
+        return
+
+    role, back_to_day_cb = await _resolve_manager_material_scope(scope, day)
+    if not role:
+        await callback.answer("Посаду не знайдено.", show_alert=True)
+        return
+
+    from database.materials import get_materials_for_day
+
+    materials = await get_materials_for_day(role, day)
+    material = next((m for m in materials if m.get("id") == material_id), None)
+    if not material:
+        await callback.answer("Матеріал не знайдено.", show_alert=True)
+        return
+
+    m_type = material.get("content_type") or "text"
+    title = material.get("title") or "Матеріал"
+    url = (material.get("resource_url") or "").strip()
+
+    if m_type == "text":
+        pages = _parse_text_pages(material.get("content") or "")
+        if not pages:
+            body = f"🔗 {html.escape(url)}" if url else "<i>Матеріал порожній.</i>"
+            kb = _build_manager_material_keyboard(scope, day, material_id, 0, 1, back_to_day_cb)
+            await _send_or_edit_manager_text_page(
+                callback.message,
+                f"📖 <b>{html.escape(title)}</b>\n\n{body}",
+                kb,
+            )
+            await callback.answer()
+            return
+
+        total_pages = len(pages)
+        page = max(0, min(page, total_pages - 1))
+        page_data = pages[page]
+        page_text = (page_data.get("text") or "").strip()
+        page_photo = page_data.get("photo")
+        if url and page == total_pages - 1:
+            link_line = f"🔗 {html.escape(url)}"
+            page_text = f"{page_text}\n\n{link_line}" if page_text else link_line
+
+        header_line = f"📖 <b>{html.escape(title)}</b>" + (f" ({page + 1}/{total_pages})" if total_pages > 1 else "")
+        full_text = f"{header_line}\n\n{page_text}".strip() if page_text else header_line
+        kb = _build_manager_material_keyboard(scope, day, material_id, page, total_pages, back_to_day_cb)
+
+        if page_photo:
+            if len(full_text) <= 1024:
+                await _send_or_edit_manager_media_page(
+                    callback.message,
+                    "photo",
+                    str(page_photo),
+                    full_text,
+                    kb,
+                )
+            else:
+                await _delete_message_safely(callback.message)
+                if callback.message:
+                    await callback.message.answer_photo(
+                        photo=str(page_photo),
+                        caption=header_line[:1024],
+                        parse_mode="HTML",
+                    )
+                    await _send_or_edit_manager_text_page(
+                        callback.message,
+                        full_text,
+                        kb,
+                        allow_edit=False,
+                    )
+        else:
+            await _send_or_edit_manager_text_page(callback.message, full_text, kb)
+        await callback.answer()
+        return
+
+    if m_type in ("photo_files", "video_files"):
+        media_kind = "photo" if m_type == "photo_files" else "video"
+        media_label = "Фото" if media_kind == "photo" else "Відео"
+        media_icon = "🖼" if media_kind == "photo" else "🎬"
+        files = _parse_media_file_list(material.get("content") or "")
+        if not files:
+            kb = _build_manager_material_keyboard(scope, day, material_id, 0, 1, back_to_day_cb)
+            await _send_or_edit_manager_text_page(
+                callback.message,
+                f"{media_icon} <b>{html.escape(title)}</b>\n\n<i>Медіафайли відсутні.</i>",
+                kb,
+            )
+            await callback.answer()
+            return
+
+        total_pages = len(files)
+        page = max(0, min(page, total_pages - 1))
+        caption = f"{media_icon} <b>{html.escape(title)}</b> · {media_label} {page + 1}/{total_pages}"
+        kb = _build_manager_material_keyboard(scope, day, material_id, page, total_pages, back_to_day_cb)
+        await _send_or_edit_manager_media_page(callback.message, media_kind, files[page], caption, kb)
+        await callback.answer()
+        return
+
+    # "video" URL or fallback non-JSON material
+    body_parts = []
+    parsed_fallback = _parse_text_pages(material.get("content") or "")
+    if parsed_fallback:
+        fallback_text = "\n\n".join((p.get("text") or "").strip() for p in parsed_fallback if (p.get("text") or "").strip())
+        if fallback_text:
+            body_parts.append(fallback_text)
+    if url:
+        body_parts.append(f"🔗 Посилання: {html.escape(url)}")
+    if not body_parts:
+        body_parts.append("<i>Вміст матеріалу відсутній.</i>")
+
+    header_icon = "🎬" if m_type == "video" else "📄"
+    full_text = f"{header_icon} <b>{html.escape(title)}</b>\n\n" + "\n\n".join(body_parts)
+    kb = _build_manager_material_keyboard(scope, day, material_id, 0, 1, back_to_day_cb)
+    await _send_or_edit_manager_text_page(callback.message, full_text, kb)
+    await callback.answer()
+
+
+async def manager_material_noop(callback: CallbackQuery):
     await callback.answer()
 
 # --- Legacy Reports (Kept for compatibility) ---
@@ -1840,6 +2195,8 @@ def register_manager_handlers(dp: Dispatcher):
     dp.callback_query.register(manager_materials_catalog, lambda c: c.data == "mgr_materials_catalog")
     dp.callback_query.register(manager_materials_role_days, lambda c: c.data and c.data.startswith("mgr_mat_role:"))
     dp.callback_query.register(manager_material_view_day, lambda c: c.data and c.data.startswith("mgr_mat_view:"))
+    dp.callback_query.register(manager_material_read_page, lambda c: c.data and c.data.startswith("mgr_mat_read:"))
+    dp.callback_query.register(manager_material_noop, lambda c: c.data == "mgr_mat_noop")
 
     # Daily Report Actions
     dp.callback_query.register(manager_remind_all_lagging, lambda c: c.data == "mgr_remind_all_lagging")
