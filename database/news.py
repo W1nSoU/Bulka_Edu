@@ -103,17 +103,20 @@ async def init_news_db(db_path: str = DB_PATH) -> None:
             failed_count INTEGER DEFAULT 0,
             total_waves INTEGER DEFAULT 0,
             status TEXT DEFAULT 'in_progress',
+            require_reaction INTEGER DEFAULT 0,
             created_at TIMESTAMP,
             created_by INTEGER
         )
         """)
-        # Автоматична міграція колонок video_file_id та media_type для існуючих БД
+        # Автоматична міграція колонок video_file_id, media_type та require_reaction для існуючих БД
         cursor = await db.execute("PRAGMA table_info(news)")
         news_cols = {row[1] for row in await cursor.fetchall()}
         if "video_file_id" not in news_cols:
             await db.execute("ALTER TABLE news ADD COLUMN video_file_id TEXT")
         if "media_type" not in news_cols:
             await db.execute("ALTER TABLE news ADD COLUMN media_type TEXT")
+        if "require_reaction" not in news_cols:
+            await db.execute("ALTER TABLE news ADD COLUMN require_reaction INTEGER DEFAULT 0")
 
         await db.execute("""
         CREATE TABLE IF NOT EXISTS news_deliveries (
@@ -132,6 +135,9 @@ async def init_news_db(db_path: str = DB_PATH) -> None:
         CREATE INDEX IF NOT EXISTS idx_news_deliveries_news_id ON news_deliveries(news_id)
         """)
         await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_news_deliveries_user_status ON news_deliveries(user_id, status)
+        """)
+        await db.execute("""
         CREATE TABLE IF NOT EXISTS news_reactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             news_id INTEGER NOT NULL,
@@ -145,6 +151,9 @@ async def init_news_db(db_path: str = DB_PATH) -> None:
         """)
         await db.execute("""
         CREATE INDEX IF NOT EXISTS idx_news_reactions_news_id ON news_reactions(news_id)
+        """)
+        await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_news_reactions_user_news ON news_reactions(user_id, news_id)
         """)
         # Міграція: оновлюємо застарілу реакцію дизлайку на сміх
         await db.execute("UPDATE news_reactions SET reaction = '😁' WHERE reaction = '👎'")
@@ -283,11 +292,13 @@ async def create_news(
     created_by: int = 0,
     video_file_id: Optional[str] = None,
     media_type: Optional[str] = None,
+    require_reaction: bool = False,
     db_path: str = DB_PATH
 ) -> int:
     """Створює запис про нову публікацію в таблиці news та повертає її ID."""
     roles_json = json.dumps(selected_roles or [], ensure_ascii=False)
     now_str = get_current_kyiv_time_str()
+    req_flag = 1 if require_reaction else 0
 
     if not media_type:
         if video_file_id:
@@ -300,10 +311,10 @@ async def create_news(
             """
             INSERT INTO news (
                 text, photo_file_id, video_file_id, media_type, selected_roles, selected_city,
-                total_recipients, total_waves, status, created_at, created_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?, ?)
+                total_recipients, total_waves, status, require_reaction, created_at, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?)
             """,
-            (text, photo_file_id, video_file_id, media_type, roles_json, selected_city, total_recipients, total_waves, now_str, created_by)
+            (text, photo_file_id, video_file_id, media_type, roles_json, selected_city, total_recipients, total_waves, req_flag, now_str, created_by)
         )
         news_id = cursor.lastrowid
         await db.commit()
@@ -351,6 +362,12 @@ async def record_delivery(
             (news_id, user_id, status, error_reason, raw_error, now_str, message_id)
         )
         await db.commit()
+    if status == "delivered":
+        try:
+            from bot.news_gate_middleware import invalidate_users_news_gate
+            invalidate_users_news_gate([user_id])
+        except Exception:
+            pass
 
 
 async def record_deliveries_batch(
@@ -383,6 +400,13 @@ async def record_deliveries_batch(
             params
         )
         await db.commit()
+    delivered_uids = [int(d["user_id"]) for d in deliveries if d.get("status") == "delivered" and d.get("user_id")]
+    if delivered_uids:
+        try:
+            from bot.news_gate_middleware import invalidate_users_news_gate
+            invalidate_users_news_gate(delivered_uids)
+        except Exception:
+            pass
 
 
 async def get_news_by_id(news_id: int, db_path: str = DB_PATH) -> Optional[Dict[str, Any]]:
@@ -748,6 +772,105 @@ async def get_news_report_recipient_ids() -> List[int]:
         logger.warning(f"Failed to fetch observers for weekly news report: {e}")
 
     return sorted(recipient_ids)
+
+
+async def get_pending_required_news_for_user(
+    user_id: int,
+    db_path: str = DB_PATH,
+) -> List[Dict[str, Any]]:
+    """
+    Повертає список обов'язкових новин (require_reaction = 1), які фактично доставлені
+    користувачу (status = 'delivered'), але ще не мають реакції від нього, у порядку id ASC.
+    """
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT
+                n.id AS news_id,
+                n.text AS text,
+                n.photo_file_id AS photo_file_id,
+                n.video_file_id AS video_file_id,
+                n.media_type AS media_type,
+                n.created_at AS created_at,
+                MAX(d.message_id) AS message_id
+            FROM news_deliveries d
+            INNER JOIN news n ON n.id = d.news_id
+            LEFT JOIN news_reactions r ON r.news_id = n.id AND r.user_id = d.user_id
+            WHERE d.user_id = ?
+              AND d.status = 'delivered'
+              AND COALESCE(n.require_reaction, 0) = 1
+              AND r.id IS NULL
+            GROUP BY n.id
+            ORDER BY n.id ASC
+            """,
+            (user_id,),
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_pending_reactions_count(
+    news_id: int,
+    db_path: str = DB_PATH,
+) -> int:
+    """Повертає кількість унікальних доставлених отримувачів новини, які ще не поставили реакцію."""
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT COUNT(DISTINCT d.user_id)
+            FROM news_deliveries d
+            LEFT JOIN news_reactions r ON r.news_id = d.news_id AND r.user_id = d.user_id
+            WHERE d.news_id = ?
+              AND d.status = 'delivered'
+              AND r.id IS NULL
+            """,
+            (news_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row and row[0] else 0
+
+
+async def set_news_require_reaction(
+    news_id: int,
+    require_reaction: bool,
+    db_path: str = DB_PATH,
+) -> bool:
+    """Вмикає або вимикає обов'язкову реакцію для конкретної новини."""
+    val = 1 if require_reaction else 0
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            "UPDATE news SET require_reaction = ? WHERE id = ?",
+            (val, news_id),
+        )
+        await db.commit()
+        changed = cursor.rowcount > 0
+    try:
+        from bot.news_gate_middleware import invalidate_all_news_gate
+        invalidate_all_news_gate()
+    except Exception:
+        pass
+    return changed
+
+
+async def update_delivery_message_id(
+    news_id: int,
+    user_id: int,
+    new_message_id: int,
+    db_path: str = DB_PATH,
+) -> None:
+    """Оновлює message_id доставленої новини після повторного надсилання користувачу."""
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            UPDATE news_deliveries
+            SET message_id = ?
+            WHERE news_id = ? AND user_id = ? AND status = 'delivered'
+            """,
+            (new_message_id, news_id, user_id),
+        )
+        await db.commit()
+
 
 
 

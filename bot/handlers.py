@@ -2965,12 +2965,12 @@ async def global_error_handler(event: ErrorEvent):
     )
 
 
-async def news_reaction_handler(callback: CallbackQuery):
+async def news_reaction_handler(callback: CallbackQuery, state: Optional[FSMContext] = None):
     """
     Обробник кліку по інлайн-кнопці реакції під новиною.
     Формат callback_data: news_react:{news_id}:{emoji}
     """
-    parts = callback.data.split(":")
+    parts = (callback.data or "").split(":")
     if len(parts) < 3:
         await callback.answer()
         return
@@ -2983,20 +2983,33 @@ async def news_reaction_handler(callback: CallbackQuery):
         return
 
     user_id = callback.from_user.id
+    import database.news as news_db_mod
     from database.news import (
         upsert_news_reaction,
         NEWS_REACTIONS,
+        get_news_by_id,
+        get_user_news_reaction,
+        get_pending_required_news_for_user,
         get_news_reactions_summary,
         format_news_reactions_line,
         update_text_with_reactions_line,
     )
     from bot.services.news_broadcaster import get_news_reaction_keyboard, news_reaction_sync_queue
+    from bot.news_gate_middleware import (
+        is_news_gate_exempt_user,
+        mark_user_clean_news_gate,
+        send_news_gate_prompt,
+    )
 
     if emoji not in NEWS_REACTIONS:
         await callback.answer("Невідома реакція.", show_alert=True)
         return
 
-    success = await upsert_news_reaction(news_id, user_id, emoji)
+    eff_db = news_db_mod.DB_PATH
+    prev_reaction = await get_user_news_reaction(news_id, user_id, db_path=eff_db)
+    news_row = await get_news_by_id(news_id, db_path=eff_db)
+
+    success = await upsert_news_reaction(news_id, user_id, emoji, db_path=eff_db)
     if not success:
         await callback.answer("Помилка збереження реакції.", show_alert=True)
         return
@@ -3004,7 +3017,7 @@ async def news_reaction_handler(callback: CallbackQuery):
     await callback.answer("✅ Реакцію враховано!")
 
     # Розраховуємо новий лічильник для оновлення поточного повідомлення
-    summary = await get_news_reactions_summary(news_id)
+    summary = await get_news_reactions_summary(news_id, db_path=eff_db)
     reactions_line = format_news_reactions_line(summary.get("breakdown", {}))
     msg = callback.message
     extra_buttons = None
@@ -3017,28 +3030,100 @@ async def news_reaction_handler(callback: CallbackQuery):
             extra_buttons = non_reaction_rows
     new_kb = get_news_reaction_keyboard(news_id, current_reaction=emoji, extra_buttons=extra_buttons)
 
-    if not msg:
-        return
-
-    caption_or_text = extract_message_html(msg)
-    if not caption_or_text:
-        return
-
-    new_text = update_text_with_reactions_line(caption_or_text, reactions_line)
-
-    try:
-        if msg.photo:
-            await msg.edit_caption(caption=new_text, reply_markup=new_kb, parse_mode="HTML")
-        else:
-            await msg.edit_text(text=new_text, reply_markup=new_kb, parse_mode="HTML")
-    except Exception as e:
-        logger.debug(f"[News Reaction] Failed to edit message: {e}")
+    if msg:
+        caption_or_text = extract_message_html(msg)
+        if caption_or_text:
+            new_text = update_text_with_reactions_line(caption_or_text, reactions_line)
+            try:
+                if msg.photo:
+                    await msg.edit_caption(caption=new_text, reply_markup=new_kb, parse_mode="HTML")
+                else:
+                    await msg.edit_text(text=new_text, reply_markup=new_kb, parse_mode="HTML")
+            except Exception as e:
+                logger.debug(f"[News Reaction] Failed to edit message: {e}")
 
     # Ставимо завдання у фонову чергу для оновлення лічильників у решти отримувачів
+    if callback.bot:
+        try:
+            news_reaction_sync_queue.schedule_sync(callback.bot, news_id, trigger_user_id=user_id)
+        except Exception as e:
+            logger.warning(f"[News Reaction] Failed to schedule sync: {e}")
+
+    # Логіка розблокування або переходу до наступної обов'язкової новини (лише при ПЕРШІЙ реакції на цю новину)
+    if (
+        prev_reaction is None
+        and news_row
+        and int(news_row.get("require_reaction") or 0) == 1
+        and callback.bot
+        and not await is_news_gate_exempt_user(user_id)
+    ):
+        remaining = await get_pending_required_news_for_user(user_id, db_path=eff_db)
+        if remaining:
+            await send_news_gate_prompt(
+                bot=callback.bot,
+                user_id=user_id,
+                pending_item=remaining[0],
+                total_pending=len(remaining),
+                prefix_note="✅ <b>Реакцію враховано!</b> Ознайомтесь із наступною новиною:",
+                db_path=eff_db,
+            )
+        else:
+            mark_user_clean_news_gate(user_id)
+            active_state = await state.get_state() if state is not None else None
+            try:
+                if active_state:
+                    await callback.bot.send_message(
+                        chat_id=user_id,
+                        text="🔓 <b>Дякуємо за реакцію!</b> Тепер можете продовжити поточну дію в боті.",
+                        parse_mode="HTML",
+                    )
+                else:
+                    unlock_kb = InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="🏠 Головне меню", callback_data="main_menu")]
+                        ]
+                    )
+                    await callback.bot.send_message(
+                        chat_id=user_id,
+                        text="🔓 <b>Дякуємо за реакцію!</b> Доступ до всіх функцій бота відкрито.",
+                        reply_markup=unlock_kb,
+                        parse_mode="HTML",
+                    )
+            except Exception as e:
+                logger.debug(f"[News Reaction] Could not send unlock notice to user {user_id}: {e}")
+
+
+async def news_resend_handler(callback: CallbackQuery):
+    """
+    Повторне надсилання обов'язкової новини користувачу за кнопкою «📩 Показати новину знову».
+    Формат callback_data: news_resend:{news_id}
+    """
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2:
+        await callback.answer()
+        return
+
     try:
-        news_reaction_sync_queue.schedule_sync(callback.bot, news_id, trigger_user_id=user_id)
-    except Exception as e:
-        logger.warning(f"[News Reaction] Failed to schedule sync: {e}")
+        news_id = int(parts[1])
+    except ValueError:
+        await callback.answer()
+        return
+
+    user_id = callback.from_user.id
+    import database.news as news_db_mod
+    from bot.news_gate_middleware import can_resend_news_now, resend_news_to_user
+
+    if not can_resend_news_now(user_id, news_id):
+        await callback.answer("⏳ Зачекайте кілька секунд перед повторним запитом.", show_alert=False)
+        return
+
+    if callback.bot:
+        sent_mid = await resend_news_to_user(callback.bot, user_id, news_id, db_path=news_db_mod.DB_PATH)
+        if sent_mid:
+            await callback.answer("📩 Новину надіслано нижче!")
+            return
+
+    await callback.answer("⚠️ Не вдалося знайти новину.", show_alert=True)
 
 
 def register_handlers(dp: Dispatcher):
@@ -3056,6 +3141,7 @@ def register_handlers(dp: Dispatcher):
     dp.message.register(start_menu, Command("start"))
     dp.message.register(process_registration_full_name, RegistrationStates.waiting_for_full_name)
     dp.callback_query.register(news_reaction_handler, lambda c: c.data and c.data.startswith("news_react:"))
+    dp.callback_query.register(news_resend_handler, lambda c: c.data and c.data.startswith("news_resend:"))
     dp.callback_query.register(menu_days, lambda c: c.data == "continue_learning")
     dp.callback_query.register(locked_day, lambda c: c.data.startswith("locked_"))
     dp.callback_query.register(day_content, lambda c: c.data.startswith("day_"))

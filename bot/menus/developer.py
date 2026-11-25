@@ -9220,7 +9220,8 @@ async def dev_news_create_start(callback: CallbackQuery, state: FSMContext):
         media_type=None,
         text_content="",
         original_text_content="",
-        is_ai_improved=False
+        is_ai_improved=False,
+        require_reaction=True,
     )
 
     text = (
@@ -9552,9 +9553,17 @@ async def _show_news_preview(callback: CallbackQuery, state: FSMContext):
 
     roles_str = ", ".join(selected_roles)
     city_str = "Усі міста" if selected_city in ("all", "ALL", "Усі міста") else selected_city
+    require_reaction = bool(data.get("require_reaction", True))
+    req_label = "Так 🔒" if require_reaction else "Ні 🔓"
+    req_btn_text = (
+        "🔒 Обов'язкова реакція: Так ✅"
+        if require_reaction
+        else "🔓 Обов'язкова реакція: Ні"
+    )
 
     buttons = [
-        [InlineKeyboardButton(text=f"🚀 Опублікувати ({recipients_count} ос.)", callback_data="dev_news_launch")]
+        [InlineKeyboardButton(text=f"🚀 Опублікувати ({recipients_count} ос.)", callback_data="dev_news_launch")],
+        [InlineKeyboardButton(text=req_btn_text, callback_data="dev_news_toggle_req")],
     ]
 
     if is_ai_improved:
@@ -9577,6 +9586,7 @@ async def _show_news_preview(callback: CallbackQuery, state: FSMContext):
         preview_meta = (
             f"👁 <b>Попередній перегляд новини</b>\n"
             f"👥 <b>Аудиторія:</b> {roles_str} ({city_str}) | 📬 <b>{recipients_count} ос.</b>\n"
+            f"🔔 <b>Обов'язкова реакція:</b> {req_label}\n"
             f"───────────────────\n\n"
         )
         caption = preview_meta + full_text
@@ -9607,6 +9617,7 @@ async def _show_news_preview(callback: CallbackQuery, state: FSMContext):
         preview_meta = (
             f"👁 <b>Попередній перегляд новини</b>\n"
             f"👥 <b>Аудиторія:</b> {roles_str} ({city_str}) | 📬 <b>{recipients_count} ос.</b>\n"
+            f"🔔 <b>Обов'язкова реакція:</b> {req_label}\n"
             f"───────────────────\n\n"
         )
         caption = preview_meta + full_text
@@ -9639,12 +9650,33 @@ async def _show_news_preview(callback: CallbackQuery, state: FSMContext):
             f"───────────────────\n"
             f"👥 <b>Аудиторія:</b> {roles_str} ({city_str})\n"
             f"📬 <b>Отримувачів:</b> {recipients_count} осіб\n"
+            f"🔔 <b>Обов'язкова реакція:</b> {req_label}\n"
             f"───────────────────\n\n"
             f"{full_text}"
         )
         await _edit_or_answer(callback.message, text, reply_markup=kb)
 
-    await callback.answer()
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+
+
+async def dev_news_toggle_req_handler(callback: CallbackQuery, state: FSMContext):
+    """Перемикає прапорець обов'язкової реакції на екрані прев'ю новини."""
+    if not await _check_news_access(callback):
+        await callback.answer("⛔️ Доступ заборонено.", show_alert=True)
+        return
+
+    data = await state.get_data()
+    new_val = not bool(data.get("require_reaction", True))
+    await state.update_data(require_reaction=new_val)
+    toast = "🔒 Обов'язкову реакцію увімкнено" if new_val else "🔓 Обов'язкову реакцію вимкнено"
+    try:
+        await callback.answer(toast, show_alert=False)
+    except Exception:
+        pass
+    await _show_news_preview(callback, state)
 
 
 async def dev_news_ai_improve_handler(callback: CallbackQuery, state: FSMContext):
@@ -9721,6 +9753,7 @@ async def dev_news_launch_handler(callback: CallbackQuery, state: FSMContext):
     full_text = data.get("full_text", "")
     selected_roles = data.get("selected_roles", ["Працівник", "Стажер"])
     selected_city = data.get("selected_city", "all")
+    require_reaction = bool(data.get("require_reaction", True))
 
     recipients = await get_matching_news_recipients(selected_roles, selected_city)
     if not recipients:
@@ -9732,6 +9765,7 @@ async def dev_news_launch_handler(callback: CallbackQuery, state: FSMContext):
 
     roles_str = ", ".join(selected_roles)
     city_str = "Усі міста" if selected_city == "all" else selected_city
+    req_mode_str = "Увімкнено 🔒" if require_reaction else "Вимкнено 🔓"
 
     total_waves = len(range(0, len(recipients), 50))
     news_id = await create_news(
@@ -9743,7 +9777,8 @@ async def dev_news_launch_handler(callback: CallbackQuery, state: FSMContext):
         total_waves=total_waves,
         created_by=callback.from_user.id,
         video_file_id=video_file_id,
-        media_type=media_type
+        media_type=media_type,
+        require_reaction=require_reaction,
     )
 
     try:
@@ -9767,6 +9802,7 @@ async def dev_news_launch_handler(callback: CallbackQuery, state: FSMContext):
         f"───────────────────\n"
         f"👥 <b>Аудиторія:</b> {roles_str} ({city_str})\n"
         f"📬 <b>Всього отримувачів:</b> {len(recipients)} осіб\n"
+        f"🔔 <b>Обов'язкова реакція:</b> {req_mode_str}\n"
         f"🌊 <b>Формат:</b> хвилями по 50 осіб з інтервалами 5-10 хв.\n\n"
         f"<i>Після повної доставки всіх хвиль ви отримаєте підсумковий звіт сюди.</i>",
         parse_mode="HTML"
@@ -9865,18 +9901,26 @@ async def dev_news_view_handler(callback: CallbackQuery):
         await callback.answer("⛔️ Доступ заборонено.", show_alert=True)
         return
 
-    from database.news import get_news_by_id, get_news_reactions_summary
+    import database.news as news_db_mod
+    from database.news import (
+        get_news_by_id,
+        get_news_reactions_summary,
+        get_pending_reactions_count,
+    )
 
     parts = callback.data.split(":")
     news_id = int(parts[1])
     back_page = parts[2] if len(parts) > 2 else "1"
 
-    news = await get_news_by_id(news_id)
+    eff_db = news_db_mod.DB_PATH
+    news = await get_news_by_id(news_id, db_path=eff_db)
     if not news:
         await callback.answer("Новину не знайдено!", show_alert=True)
         return
 
-    summary = await get_news_reactions_summary(news_id)
+    summary = await get_news_reactions_summary(news_id, db_path=eff_db)
+    pending_cnt = await get_pending_reactions_count(news_id, db_path=eff_db)
+    req_enabled = bool(news.get("require_reaction"))
 
     total = news.get("total_recipients") or 0
     sent = news.get("sent_count") or 0
@@ -9900,6 +9944,11 @@ async def dev_news_view_handler(callback: CallbackQuery):
     city = news.get("selected_city") or "all"
     city_str = "Усі міста" if city == "all" else city
     clean_news_body = sanitize_telegram_html(news.get('text', ''))
+    lock_status_line = (
+        f"🔒 Блокування без реакції: <b>Увімкнено</b> (очікують: <b>{pending_cnt}</b> ос.)"
+        if req_enabled
+        else "🔓 Блокування без реакції: <b>Вимкнено</b>"
+    )
 
     stats_block = (
         f"📊 <b>Статистика новини:</b>\n"
@@ -9908,7 +9957,8 @@ async def dev_news_view_handler(callback: CallbackQuery):
         f"📬 Всього отримувачів: <b>{total}</b>\n"
         f"✅ Успішно доставлено: <b>{sent}</b> ({sent_pct}%)\n"
         f"❌ Не вдалося доставити: <b>{failed}</b> ({failed_pct}%)\n"
-        f"💬 Отримано реакцій: <b>{total_reactions}</b> ({reaction_pct}%)\n\n"
+        f"💬 Отримано реакцій: <b>{total_reactions}</b> ({reaction_pct}%)\n"
+        f"{lock_status_line}\n\n"
         f"<b>Емоції:</b>\n"
         f"👍 {r_thumbs}  |  🔥 {r_fire}  |  😁 {r_laugh}  |  ❤️ {r_love}  |  🤔 {r_think}"
     )
@@ -9920,7 +9970,9 @@ async def dev_news_view_handler(callback: CallbackQuery):
         f"{stats_block}"
     )
 
+    toggle_lock_text = "🔓 Зняти блокування" if req_enabled else "🔒 Увімкнути блокування"
     buttons = [
+        [InlineKeyboardButton(text=toggle_lock_text, callback_data=f"dev_news_toggle_lock:{news_id}:{back_page}")],
         [InlineKeyboardButton(text="📊 Завантажити звіт (Excel)", callback_data=f"dev_news_report:{news_id}")],
         [InlineKeyboardButton(text="🔙 До списку новин", callback_data=f"dev_news_history:{back_page}")]
     ]
@@ -9975,7 +10027,46 @@ async def dev_news_view_handler(callback: CallbackQuery):
     else:
         await _edit_or_answer(callback.message, text, reply_markup=reply_markup)
 
-    await callback.answer()
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+
+
+async def dev_news_toggle_lock_handler(callback: CallbackQuery):
+    """Екстрене перемикання обов'язкової реакції для вже опублікованої новини."""
+    if not await _check_news_access(callback):
+        await callback.answer("⛔️ Доступ заборонено.", show_alert=True)
+        return
+
+    import database.news as news_db_mod
+    from database.news import get_news_by_id, set_news_require_reaction
+
+    parts = callback.data.split(":")
+    news_id = int(parts[1])
+    back_page = parts[2] if len(parts) > 2 else "1"
+
+    eff_db = news_db_mod.DB_PATH
+    news = await get_news_by_id(news_id, db_path=eff_db)
+    if not news:
+        await callback.answer("Новину не знайдено!", show_alert=True)
+        return
+
+    new_state = not bool(news.get("require_reaction"))
+    await set_news_require_reaction(news_id, new_state, db_path=eff_db)
+    msg = (
+        "🔒 Блокування без реакції увімкнено!"
+        if new_state
+        else "🔓 Блокування знято! Доступ відкрито для всіх отримувачів цієї новини."
+    )
+    try:
+        await callback.answer(msg, show_alert=True)
+    except Exception:
+        pass
+
+    # Перемальовуємо картку новини з оновленими даними
+    callback_copy = callback.model_copy(update={"data": f"dev_news_view:{news_id}:{back_page}"})
+    await dev_news_view_handler(callback_copy)
 
 
 async def dev_news_report_handler(callback: CallbackQuery):
@@ -14234,9 +14325,11 @@ def register_developer_menu_handlers(dp: Dispatcher):
     dp.callback_query.register(dev_news_select_city_handler, lambda c: c.data and c.data.startswith("dev_news_select_city:"))
     dp.callback_query.register(dev_news_ai_improve_handler, lambda c: c.data == "dev_news_ai_improve")
     dp.callback_query.register(dev_news_revert_orig_handler, lambda c: c.data == "dev_news_revert_orig")
+    dp.callback_query.register(dev_news_toggle_req_handler, lambda c: c.data == "dev_news_toggle_req")
     dp.callback_query.register(dev_news_launch_handler, NewsCreationStates.confirm_dispatch, lambda c: c.data == "dev_news_launch")
     dp.callback_query.register(dev_news_history_handler, lambda c: c.data and (c.data == "dev_news_history" or c.data.startswith("dev_news_history:")))
     dp.callback_query.register(dev_news_view_handler, lambda c: c.data and c.data.startswith("dev_news_view:"))
+    dp.callback_query.register(dev_news_toggle_lock_handler, lambda c: c.data and c.data.startswith("dev_news_toggle_lock:"))
     dp.callback_query.register(dev_news_report_handler, lambda c: c.data and c.data.startswith("dev_news_report:"))
     dp.callback_query.register(dev_news_weekly_report_handler, lambda c: c.data == "dev_news_weekly_report")
 

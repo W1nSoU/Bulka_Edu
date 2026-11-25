@@ -169,6 +169,10 @@ async def start_bot():
     
     # Підключаємо middleware
     dp.update.outer_middleware.register(AccessMiddleware())
+    from bot.news_gate_middleware import NewsReactionGateMiddleware
+    news_gate = NewsReactionGateMiddleware()
+    dp.message.outer_middleware.register(news_gate)
+    dp.callback_query.outer_middleware.register(news_gate)
     
     # Реєструємо обробники
     register_handlers(dp)
