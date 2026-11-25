@@ -71,9 +71,9 @@ async def _handle_start_escape(message: Message, state: FSMContext) -> bool:
     if message.text and message.text.strip().startswith("/start"):
         await _cleanup_temp_ai_file(state)
         await state.clear()
-        from bot.handlers import command_start_handler
+        from bot.handlers import start_menu
 
-        await command_start_handler(message, state)
+        await start_menu(message, state)
         return True
     return False
 
