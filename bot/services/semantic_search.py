@@ -1121,8 +1121,8 @@ async def hybrid_search_chunks(
     has_relevant = bool(
         top_item["is_exact_match"]
         or top_item["has_partial_exact"]
-        or top_item["lexical_score"] >= 0.20
-        or (active_q_emb is not None and top_item["vector_score"] >= 0.25)
+        or top_item["lexical_score"] >= 0.25
+        or (active_q_emb is not None and top_item["vector_score"] >= 0.42)
     )
 
     selected: list[dict] = []
@@ -1156,17 +1156,24 @@ async def hybrid_search_chunks(
         used_chars += block_len
         return True
 
-    # 1. Include top relevant full chunks (always consider #0; filter clear zero-signal tail).
-    for idx, item in enumerate(scored[:TOP_FULL_CHUNKS]):
+    # 1. Include top relevant full chunks with strict noise filtering.
+    # If exact lexical matches exist, guard against unrelated pure-vector chunks (< 0.45) leaking into context.
+    top_slice = scored[:TOP_FULL_CHUNKS]
+    has_exact_in_top = any(
+        item["is_exact_match"] and (not primary_filter_active or item["matches_primary"])
+        for item in top_slice
+    )
+    vector_cutoff = 0.45 if has_exact_in_top else 0.38
+    for idx, item in enumerate(top_slice):
         if primary_filter_active and not item["matches_primary"]:
             continue
-        if (
-            idx == 0
-            or item["is_exact_match"]
+        is_lexically_grounded = bool(
+            item["is_exact_match"]
             or item["has_partial_exact"]
-            or item["lexical_score"] > 0
-            or item["vector_score"] >= 0.18
-        ):
+            or item["lexical_score"] >= 0.15
+        )
+        is_strongly_semantic = active_q_emb is not None and item["vector_score"] >= vector_cutoff
+        if is_lexically_grounded or is_strongly_semantic:
             _add_entry(item, item["chunk"]["chunk_text"])
 
     # 2. Guarantee coverage for ALL remaining chunks containing exact term matches.

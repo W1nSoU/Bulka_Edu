@@ -1786,9 +1786,9 @@ async def process_keyword_search(message: types.Message, state: FSMContext):
 
     if result.get("status") == "ok" and result.get("text"):
         text = sanitize_telegram_html(f"🥐 <b>BULKA радник</b>\n\n{result['text']}")
-    elif result.get("status") == "fallback_lexical" and result.get("text"):
-        logger.warning(f"GPT unavailable, returning clean lexical chunk fallback for user={user_id}")
-        text = sanitize_telegram_html(result["text"])
+    elif result.get("status") == "unavailable":
+        logger.warning(f"GPT unavailable for user={user_id}, returning honest unavailable notice")
+        text = "⚠️ <b>BULKA радник</b> тимчасово недоступний, спробуйте пізніше."
     else:
         text = (
             f"😿 На жаль, я не знайшов інформації за запитом <b>«{html.escape(query)}»</b>.\n"
@@ -1809,7 +1809,7 @@ async def process_keyword_search(message: types.Message, state: FSMContext):
     )
 
     orig_instructions = []
-    if result.get("status") in ("ok", "fallback_lexical") and result.get("used_instruction_ids"):
+    if result.get("status") == "ok" and result.get("used_instruction_ids"):
         from database.instructions import get_instructions_with_original_by_ids
 
         orig_instructions = await get_instructions_with_original_by_ids(result["used_instruction_ids"])
@@ -2987,8 +2987,10 @@ async def news_reaction_handler(callback: CallbackQuery, state: Optional[FSMCont
     from database.news import (
         upsert_news_reaction,
         NEWS_REACTIONS,
+        NEWS_REACTION_MIN_READ_SEC,
         get_news_by_id,
         get_user_news_reaction,
+        get_news_reaction_wait_seconds,
         get_pending_required_news_for_user,
         get_news_reactions_summary,
         format_news_reactions_line,
@@ -3008,6 +3010,26 @@ async def news_reaction_handler(callback: CallbackQuery, state: Optional[FSMCont
     eff_db = news_db_mod.DB_PATH
     prev_reaction = await get_user_news_reaction(news_id, user_id, db_path=eff_db)
     news_row = await get_news_by_id(news_id, db_path=eff_db)
+
+    # Мінімальний таймер читання (10 сек після доставки) для першої реакції на обов'язкову новину
+    if (
+        prev_reaction is None
+        and news_row
+        and int(news_row.get("require_reaction") or 0) == 1
+        and not await is_news_gate_exempt_user(user_id)
+    ):
+        wait_sec = await get_news_reaction_wait_seconds(
+            news_id,
+            user_id,
+            min_read_sec=NEWS_REACTION_MIN_READ_SEC,
+            db_path=eff_db,
+        )
+        if wait_sec > 0:
+            await callback.answer(
+                f"⏳ Будь ласка, уважно прочитайте новину (залишилось {wait_sec} сек.)",
+                show_alert=True,
+            )
+            return
 
     success = await upsert_news_reaction(news_id, user_id, emoji, db_path=eff_db)
     if not success:

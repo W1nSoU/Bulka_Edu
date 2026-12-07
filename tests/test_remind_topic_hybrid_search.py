@@ -372,12 +372,32 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
             sys_prompt = kwargs["messages"][0]["content"]
             user_q = kwargs["messages"][1]["content"]
             if "Космодром" in user_q:
-                return NO_ANSWER_MARKER
+                return json.dumps({
+                    "verdict": "no_answer",
+                    "answer_html": "",
+                    "used_chunk_ids": [],
+                    "used_instruction_ids": [],
+                })
             if "актом повернення на РЦ" in sys_prompt:
-                return "Повернення оформлюється актом до вівторка [Продавець-приймальник, День 3]."
+                return json.dumps({
+                    "verdict": "answered",
+                    "answer_html": "Повернення оформлюється актом до вівторка [Фрагмент 1].",
+                    "used_chunk_ids": [1],
+                    "used_instruction_ids": [],
+                })
             if "процедура повернення" in user_q:
-                return NO_ANSWER_MARKER
-            return "Вітайте покупця та видайте чек [День 1]."
+                return json.dumps({
+                    "verdict": "no_answer",
+                    "answer_html": "",
+                    "used_chunk_ids": [],
+                    "used_instruction_ids": [],
+                })
+            return json.dumps({
+                "verdict": "answered",
+                "answer_html": "Вітайте покупця та видайте чек.",
+                "used_chunk_ids": [1],
+                "used_instruction_ids": [],
+            })
 
         def domain_vec(txt: str) -> list[float]:
             if "Космодром" in txt or "Марс" in txt:
@@ -394,8 +414,10 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res_empty_role["status"], "ok")
         self.assertTrue(res_empty_role["used_network_fallback"])
-        self.assertIn("У матеріалах твоєї посади відповіді не знайдено", res_empty_role["text"])
+        self.assertIn("У матеріалах твоєї посади повної відповіді не знайдено", res_empty_role["text"])
+        self.assertIn("📚 <b>Джерела:</b>", res_empty_role["text"])
         self.assertIn("Продавець-приймальник", res_empty_role["text"])
+        self.assertNotIn("[Фрагмент 1]", res_empty_role["text"])
 
         # 2) Role WITH answer in own materials stops at Stage 1 without mixing network.
         fake_client.chat.completions.calls.clear()
@@ -411,7 +433,7 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake_client.chat.completions.calls), 1)
         self.assertNotIn("Продавець-приймальник", res_own_role["text"])
 
-        # 3) Role whose Stage 1 chunk lacks specific answer triggers Stage 2 via NO_ANSWER_MARKER.
+        # 3) Role whose Stage 1 chunk lacks specific answer triggers Stage 2 via verdict=no_answer.
         fake_client.chat.completions.calls.clear()
         res_stage2 = await answer_remind_topic(
             question="Яка процедура повернення товару на РЦ?",
@@ -436,7 +458,7 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_global["status"], "ok")
         self.assertFalse(res_global["used_network_fallback"])
 
-        # 5) OpenAI failure -> clean lexical fallback without raw JSON.
+        # 5) OpenAI failure -> honest unavailable status (no raw chunk dump).
         failing_client = _FailingOpenAIClient()
         res_fallback = await answer_remind_topic(
             question="Повернення на РЦ",
@@ -445,9 +467,9 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
             db_path=self.db_path,
             client=failing_client,
         )
-        self.assertEqual(res_fallback["status"], "fallback_lexical")
-        self.assertIn("актом повернення на РЦ", res_fallback["text"])
-        self.assertNotIn("AgACAg", res_fallback["text"])
+        self.assertEqual(res_fallback["status"], "unavailable")
+        self.assertEqual(res_fallback["text"], "")
+        self.assertEqual(res_fallback["used_instruction_ids"], [])
 
         # 6) Unrelated question with orthogonal embedding -> not_found without even needing GPT.
         fake_client.chat.completions.calls.clear()
@@ -461,8 +483,8 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_none["status"], "not_found")
         self.assertEqual(len(fake_client.chat.completions.calls), 0)
 
-        # 7) Short keyword query 'РЦ' in global scope forbids NO_ANSWER_MARKER in prompt,
-        # and even an adversarial GPT returning NO_ANSWER_MARKER degrades safely to lexical excerpts (never 'not_found').
+        # 7) Short keyword query 'РЦ' uses Structured Outputs with temperature=0.0,
+        # and if GPT honestly says no_answer, we respect it and return not_found (no forced hallucination).
         fake_client.chat.completions.calls.clear()
         res_rc_ok = await answer_remind_topic(
             question="РЦ",
@@ -473,12 +495,16 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res_rc_ok["status"], "ok")
         self.assertEqual(len(fake_client.chat.completions.calls), 1)
-        rc_sys_prompt = fake_client.chat.completions.calls[0]["messages"][0]["content"]
-        self.assertNotIn(NO_ANSWER_MARKER, rc_sys_prompt)
+        self.assertEqual(fake_client.chat.completions.calls[0]["temperature"], 0.0)
 
         adversarial_client = _FakeOpenAIClient(
             vector_fn=domain_vec,
-            chat_handler=lambda kwargs, idx: NO_ANSWER_MARKER,
+            chat_handler=lambda kwargs, idx: json.dumps({
+                "verdict": "no_answer",
+                "answer_html": "",
+                "used_chunk_ids": [],
+                "used_instruction_ids": [],
+            }),
         )
         res_rc_adversarial = await answer_remind_topic(
             question="РЦ",
@@ -487,9 +513,8 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
             db_path=self.db_path,
             client=adversarial_client,
         )
-        self.assertEqual(res_rc_adversarial["status"], "fallback_lexical")
-        self.assertNotIn(NO_ANSWER_MARKER, res_rc_adversarial["text"])
-        self.assertIn("РЦ", res_rc_adversarial["text"])
+        self.assertEqual(res_rc_adversarial["status"], "not_found")
+        self.assertEqual(res_rc_adversarial["text"], "")
         self.assertEqual(len(adversarial_client.chat.completions.calls), 1)
 
     async def test_domain_synonyms_copy_paste_cleanup_and_topic_lists(self):
@@ -527,10 +552,25 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
             sys_prompt = kwargs["messages"][0]["content"]
             user_prompt = kwargs["messages"][1]["content"]
             if "Місяць" in user_prompt:
-                return NO_ANSWER_MARKER
+                return json.dumps({
+                    "verdict": "no_answer",
+                    "answer_html": "",
+                    "used_chunk_ids": [],
+                    "used_instruction_ids": [],
+                })
             if "Прийом поставки з РЦ #1" in sys_prompt and "Прийом поставки з РЦ #12" in sys_prompt:
-                return "Знайдено всі правила по РЦ та складу [Роль РЦ 1, День 1]."
-            return "Знайдено інструкцію [День 2]."
+                return json.dumps({
+                    "verdict": "answered",
+                    "answer_html": "Знайдено всі правила по РЦ та складу.",
+                    "used_chunk_ids": [1],
+                    "used_instruction_ids": [],
+                })
+            return json.dumps({
+                "verdict": "answered",
+                "answer_html": "Знайдено інструкцію.",
+                "used_chunk_ids": [1],
+                "used_instruction_ids": [],
+            })
 
         fake_client = _FakeOpenAIClient(vector_fn=vec_fn, chat_handler=smart_chat)
 
@@ -604,6 +644,94 @@ class TestHybridSearchAndSqliteCache(unittest.IsolatedAsyncioTestCase):
             client=fake_client,
         )
         self.assertEqual(ans_moon["status"], "not_found")
+
+    async def test_strict_grounding_planohero_excludes_eggs_and_escalates_mention_only(self):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS instructions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source_file_name TEXT,
+                    original_file_path TEXT,
+                    original_telegram_file_id TEXT,
+                    original_file_name TEXT,
+                    created_by INTEGER,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            await db.execute(
+                "INSERT INTO materials (role, day, content_type, title, content) VALUES (?, ?, 'text', ?, ?)",
+                (
+                    "Керівник ТТ",
+                    3,
+                    "День 3",
+                    "Інструкція по роботі з програмою Planohero включає текстовий матеріал та 49 слайдів.",
+                ),
+            )
+            await db.execute(
+                "INSERT INTO instructions (id, title, content) VALUES (?, ?, ?)",
+                (
+                    77,
+                    "ОСОБЛИВОСТІ ПРИЙМАННЯ ЯЄЦЬ НА РЦ ТА ТОРГОВІЙ ТОЧЦІ",
+                    "Яйця приймаються за температури +4...+20°C з перевіркою цілісності шкаралупи.",
+                ),
+            )
+            await db.commit()
+
+        # Simulate realistic cosine similarity (~0.28) between Planohero query and unrelated Eggs instruction
+        def noisy_vec(txt: str) -> list[float]:
+            if "Planohero" in txt:
+                return [1.0, 0.0]
+            return [0.28, 0.96]
+
+        def strict_chat(kwargs, call_idx):
+            sys_prompt = kwargs["messages"][0]["content"]
+            # Eggs instruction must NOT leak into context when Planohero is an exact match
+            self.assertNotIn("ОСОБЛИВОСТІ ПРИЙМАННЯ ЯЄЦЬ", sys_prompt)
+            return json.dumps({
+                "verdict": "mention_only",
+                "answer_html": "У базі є лише згадка про інструкцію Planohero (49 слайдів), але її тексту немає.",
+                "used_chunk_ids": [1],
+                "used_instruction_ids": [77],  # Even if GPT tries to cite unincluded ID, validator blocks it
+            })
+
+        fake_client = _FakeOpenAIClient(vector_fn=noisy_vec, chat_handler=strict_chat)
+        res = await answer_remind_topic(
+            question="Planohero",
+            role_filter="Керівник ТТ",
+            user_id=999,
+            db_path=self.db_path,
+            client=fake_client,
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["verdict"], "mention_only")
+        self.assertEqual(res["used_instruction_ids"], [])
+        self.assertIn("📚 <b>Джерела:</b>", res["text"])
+        self.assertIn("Керівник ТТ", res["text"])
+        self.assertNotIn("ЯЄЦЬ", res["text"])
+
+        # Zero used_chunk_ids anti-hallucination guard -> rejected as not_found
+        ungrounded_client = _FakeOpenAIClient(
+            vector_fn=noisy_vec,
+            chat_handler=lambda kwargs, idx: json.dumps({
+                "verdict": "answered",
+                "answer_html": "Вигадана інструкція по Planohero",
+                "used_chunk_ids": [],
+                "used_instruction_ids": [],
+            }),
+        )
+        res_ungrounded = await answer_remind_topic(
+            question="Planohero",
+            role_filter=None,
+            user_id=999,
+            db_path=self.db_path,
+            client=ungrounded_client,
+        )
+        self.assertEqual(res_ungrounded["status"], "not_found")
 
 
 class TestRemindHandlersAndDynamicRoles(unittest.IsolatedAsyncioTestCase):

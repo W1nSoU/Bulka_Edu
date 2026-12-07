@@ -12,6 +12,56 @@ from . import DB_PATH
 logger = logging.getLogger(__name__)
 
 NEWS_REACTIONS = ["👍", "🔥", "😁", "❤️", "🤔"]
+NEWS_REACTION_MIN_READ_SEC = 10
+
+
+async def get_user_news_delivered_at(
+    news_id: int,
+    user_id: int,
+    db_path: str = DB_PATH,
+) -> Optional[str]:
+    """Повертає час доставки (YYYY-MM-DD HH:MM:SS) новини конкретному користувачу або None."""
+    async with aiosqlite.connect(db_path) as db:
+        cursor = await db.execute(
+            """
+            SELECT delivered_at
+            FROM news_deliveries
+            WHERE news_id = ? AND user_id = ? AND status = 'delivered' AND delivered_at IS NOT NULL
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (int(news_id), int(user_id)),
+        )
+        row = await cursor.fetchone()
+        return str(row[0]) if row and row[0] else None
+
+
+async def get_news_reaction_wait_seconds(
+    news_id: int,
+    user_id: int,
+    min_read_sec: int = NEWS_REACTION_MIN_READ_SEC,
+    db_path: str = DB_PATH,
+) -> int:
+    """
+    Повертає кількість секунд, що залишилися до дозволу поставити першу реакцію
+    на обов'язкову новину (0, якщо вже можна реагувати або час доставки відсутній).
+    """
+    if min_read_sec <= 0:
+        return 0
+    delivered_str = await get_user_news_delivered_at(news_id, user_id, db_path=db_path)
+    if not delivered_str:
+        return 0
+    try:
+        delivered_dt = datetime.strptime(delivered_str.strip()[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0
+    tz = pytz.timezone(TIMEZONE)
+    now_dt = datetime.now(tz).replace(tzinfo=None)
+    elapsed = (now_dt - delivered_dt).total_seconds()
+    remaining = min_read_sec - elapsed
+    if remaining <= 0:
+        return 0
+    return max(1, int(remaining + 0.9999))
 
 
 def get_current_kyiv_time_str() -> str:

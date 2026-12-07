@@ -160,47 +160,69 @@ async def backfill_materials_summaries_background():
 
 NO_ANSWER_MARKER = "__NO_ANSWER_IN_MATERIALS__"
 NETWORK_FALLBACK_NOTE = (
-    "<i>ℹ️ У матеріалах твоєї посади відповіді не знайдено, "
+    "<i>ℹ️ У матеріалах твоєї посади повної відповіді не знайдено, "
     "тому я перевірив інструкції всієї мережі:</i>\n\n"
 )
 
+_RAG_RESPONSE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "bulka_rag_answer",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "verdict": {
+                    "type": "string",
+                    "enum": ["answered", "mention_only", "no_answer"],
+                },
+                "answer_html": {"type": "string"},
+                "used_chunk_ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                },
+                "used_instruction_ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                },
+            },
+            "required": ["verdict", "answer_html", "used_chunk_ids", "used_instruction_ids"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+_STRAY_FRAGMENT_RE = re.compile(
+    r"\s*\[(?:Фрагмент|Джерело|Fragment|Source)\s*#?\d+(?:\s*,\s*#?\d+)*\]",
+    re.IGNORECASE,
+)
+_STRAY_INST_TAG_RE = re.compile(r"\s*\[INST_ID=\d+\]", re.IGNORECASE)
+
 
 def _format_gpt_telegram_html(raw_text: str) -> str:
-    """Converts any leftover Markdown bolding/headings and sanitizes output for Telegram HTML."""
+    """Converts any leftover Markdown bolding/headings, strips stray fragment tags, and sanitizes Telegram HTML."""
     text = (raw_text or "").strip()
+    text = _STRAY_FRAGMENT_RE.sub("", text)
+    text = _STRAY_INST_TAG_RE.sub("", text)
     text = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", text)
     text = re.sub(r"\*\*([^\n*]+?)\*\*", r"<b>\1</b>", text)
     return sanitize_telegram_html(text)
 
 
-def _format_extractive_fallback(
-    question: str,
-    results: list[dict],
-    used_network_fallback: bool = False,
-    max_items: int = 8,
-) -> str:
-    """Formats clean chunk excerpts when OpenAI chat completion is unavailable."""
-    safe_q = html.escape((question or "").strip())
-    lines: list[str] = [
-        f"🔎 <b>Результати пошуку за запитом «{safe_q}»</b>",
-        "<i>BULKA радник тимчасово недоступний. Показую знайдені фрагменти з інструкцій:</i>",
-        "",
-    ]
-    if used_network_fallback:
-        lines.append(NETWORK_FALLBACK_NOTE.strip())
-        lines.append("")
-
-    for idx, item in enumerate(results[:max_items], 1):
-        label = html.escape(item.get("sources_label") or "Інструкція")
-        excerpt = (item.get("excerpt") or "").strip()
-        if len(excerpt) > 450:
-            excerpt = excerpt[:449].rstrip() + "…"
-        lines.append(f"{idx}. <b>{label}</b>")
-        if excerpt:
-            lines.append(f"   {html.escape(excerpt)}")
-        lines.append("")
-
-    return sanitize_telegram_html("\n".join(lines).strip())
+def _chunk_instruction_ids(item: dict) -> list[int]:
+    """Extracts positive instruction IDs associated with a single retrieved chunk."""
+    ids: list[int] = []
+    for src in item.get("sources") or []:
+        try:
+            day_val = int(src.get("day") or 0)
+            mat_id = int(src.get("material_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if day_val == 0 and mat_id < 0:
+            inst_id = abs(mat_id)
+            if inst_id not in ids:
+                ids.append(inst_id)
+    return ids
 
 
 def _build_chunks_context(results: list[dict]) -> str:
@@ -208,9 +230,123 @@ def _build_chunks_context(results: list[dict]) -> str:
     for idx, item in enumerate(results, 1):
         label = item.get("sources_label") or "Загальні матеріали"
         excerpt = (item.get("excerpt") or "").strip()
-        if excerpt:
-            blocks.append(f"Фрагмент {idx} [{label}]:\n{excerpt}")
+        if not excerpt:
+            continue
+        inst_ids = _chunk_instruction_ids(item)
+        inst_meta = f" | INST_ID={','.join(str(i) for i in inst_ids)}" if inst_ids else ""
+        blocks.append(f"[Фрагмент #{idx} | Джерело: {label}{inst_meta}]\n{excerpt}")
     return "\n\n---\n\n".join(blocks)
+
+
+def _format_sources_footer(results: list[dict], used_chunk_ids: list[int]) -> str:
+    """Builds a deterministic Telegram HTML sources block strictly from validated used_chunk_ids."""
+    labels: list[str] = []
+    for cid in used_chunk_ids:
+        if 1 <= cid <= len(results):
+            lbl = (results[cid - 1].get("sources_label") or "").strip()
+            if lbl and lbl not in labels:
+                labels.append(lbl)
+    if not labels:
+        return ""
+    lines = ["", "📚 <b>Джерела:</b>"]
+    for lbl in labels:
+        lines.append(f"• {html.escape(lbl)}")
+    return "\n".join(lines)
+
+
+def _validate_used_instruction_ids(
+    results: list[dict],
+    used_chunk_ids: list[int],
+    requested_inst_ids: list[int],
+) -> list[int]:
+    """Allows attaching an original instruction ONLY if it belongs to a validated used chunk."""
+    if not requested_inst_ids or not results or not used_chunk_ids:
+        return []
+    allowed_ids: set[int] = set()
+    for cid in used_chunk_ids:
+        if 1 <= cid <= len(results):
+            allowed_ids.update(_chunk_instruction_ids(results[cid - 1]))
+    validated: list[int] = []
+    for raw_id in requested_inst_ids:
+        try:
+            iid = abs(int(raw_id))
+        except (TypeError, ValueError):
+            continue
+        if iid in allowed_ids and iid not in validated:
+            validated.append(iid)
+    return validated
+
+
+def _log_rag_gap(
+    verdict: str,
+    question: str,
+    role_filter: Optional[str],
+    results: list[dict],
+    user_id: Optional[int] = None,
+) -> None:
+    """Logs unanswered or mention-only queries so admins can spot missing instructions in the knowledge base."""
+    top_score = round(float(results[0].get("score") or 0.0), 4) if results else 0.0
+    top_vec = round(float(results[0].get("vector_score") or 0.0), 4) if results else 0.0
+    logger.warning(
+        f"RAG_GAP verdict={verdict} user={user_id} role='{role_filter or 'ALL'}' "
+        f"chunks={len(results)} top_score={top_score} top_vec={top_vec} "
+        f"query='{question[:120]}'"
+    )
+
+
+def _parse_structured_rag_response(raw_content: str, results: list[dict]) -> Optional[dict]:
+    """Parses JSON Structured Output from GPT, with safe handling for legacy NO_ANSWER_MARKER."""
+    raw = (raw_content or "").strip()
+    if not raw or NO_ANSWER_MARKER in raw:
+        return {
+            "verdict": "no_answer",
+            "answer_html": "",
+            "used_chunk_ids": [],
+            "used_instruction_ids": [],
+        }
+
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    verdict = str(data.get("verdict") or "no_answer").strip()
+    if verdict not in ("answered", "mention_only", "no_answer"):
+        verdict = "no_answer"
+
+    raw_chunk_ids = data.get("used_chunk_ids") or []
+    valid_chunk_ids: list[int] = []
+    for cid in raw_chunk_ids:
+        try:
+            c_int = int(cid)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= c_int <= len(results) and c_int not in valid_chunk_ids:
+            valid_chunk_ids.append(c_int)
+
+    raw_inst_ids = data.get("used_instruction_ids") or []
+    valid_inst_ids = _validate_used_instruction_ids(results, valid_chunk_ids, raw_inst_ids)
+
+    answer_html = _format_gpt_telegram_html(str(data.get("answer_html") or ""))
+
+    # Strict grounding guard: if the model claims answered/mention_only but cited 0 valid chunks or empty text, reject.
+    if verdict in ("answered", "mention_only") and (not valid_chunk_ids or not answer_html):
+        return {
+            "verdict": "no_answer",
+            "answer_html": "",
+            "used_chunk_ids": [],
+            "used_instruction_ids": [],
+        }
+
+    return {
+        "verdict": verdict,
+        "answer_html": answer_html,
+        "used_chunk_ids": valid_chunk_ids,
+        "used_instruction_ids": valid_inst_ids,
+    }
 
 
 async def _synthesize_answer_from_chunks(
@@ -220,15 +356,12 @@ async def _synthesize_answer_from_chunks(
     is_network_wide: bool,
     user_id: Optional[int] = None,
     client=None,
-    allow_no_answer: bool = True,
     term_hints: Optional[list[str]] = None,
-) -> tuple[Optional[str], bool]:
+) -> tuple[Optional[dict], bool]:
     """
-    Calls gpt-4o-mini on retrieved chunks.
+    Calls gpt-4o-mini with temperature=0.0 and Structured Outputs (strict JSON schema).
 
-    Returns (answer_text_or_none, gpt_was_available).
-    When `allow_no_answer=True` and GPT determines the excerpts do not answer the
-    question, returns (NO_ANSWER_MARKER, True).
+    Returns (structured_payload_or_none, gpt_was_available).
     """
     active_client = client if client is not None else get_client()
     if not active_client:
@@ -236,48 +369,22 @@ async def _synthesize_answer_from_chunks(
 
     context = _build_chunks_context(results)
     if not context:
-        return (NO_ANSWER_MARKER, True) if allow_no_answer else (None, False)
-
-    citation_rule = (
-        "Обов'язково вказуй точне джерело з мітки Фрагмента для кожного факту або блоку: "
-        "для навчальних матеріалів у форматі [Посада (День X, сторінка Y)] або [Посада (День X)], "
-        "а для корпоративних інструкцій у форматі [Інструкція: Назва теми]. "
-        "НЕ вигадуй номери сторінок чи днів, бери їх ТІЛЬКИ з заголовка Фрагмент [...] і НЕ пиши [Джерело N]."
-        if is_network_wide
-        else "Обов'язково вказуй точне джерело з мітки Фрагмента для кожного факту або блоку: "
-        "до якого дня та сторінки відноситься навчальний матеріал (наприклад: [День X, сторінка Y]) "
-        "або назву корпоративної інструкції (наприклад: [Інструкція: Назва теми]). "
-        "НЕ пиши [Джерело N]."
-    )
+        return {
+            "verdict": "no_answer",
+            "answer_html": "",
+            "used_chunk_ids": [],
+            "used_instruction_ids": [],
+        }, True
 
     instruction_chunks = 0
     instruction_sources: list[str] = []
     for item in results:
-        srcs = item.get("sources") or []
-        inst_labels = [
-            (s.get("title") or s.get("display_role") or "").strip()
-            for s in srcs
-            if int(s.get("day") or 0) == 0
-            and (
-                str(s.get("title") or "").startswith("Інструкція:")
-                or str(s.get("display_role") or "").startswith("Інструкція:")
-            )
-        ]
-        lbl = (item.get("sources_label") or "").strip()
-        if not inst_labels and "Інструкція:" in lbl:
-            inst_labels = [lbl]
-        if inst_labels:
+        if _chunk_instruction_ids(item):
             instruction_chunks += 1
-            for cand in inst_labels:
-                if cand and cand not in instruction_sources:
-                    instruction_sources.append(cand)
+            lbl = (item.get("sources_label") or "").strip()
+            if lbl and lbl not in instruction_sources:
+                instruction_sources.append(lbl)
 
-    no_answer_rule = (
-        f"• Тільки якщо надані фрагменти тематично зовсім не стосуються запиту й не містять жодної "
-        f"корисної згадки чи правила за цією темою, відповідай ОДНИМ точним рядком: {NO_ANSWER_MARKER}\n"
-        if allow_no_answer
-        else "• Склади огляд усіх наявних згадок, правил і деталей за темою з наданих фрагментів.\n"
-    )
     terminology_note = (
         f"• Термінологія мережі BULKA для цього запиту: {' '.join(term_hints)}\n"
         if term_hints
@@ -285,25 +392,34 @@ async def _synthesize_answer_from_chunks(
     )
 
     system_prompt = (
-        "Ти — BULKA радник, інтелектуальний помічник навчальної платформи мережі пекарень BULKA.\n"
-        "Твоє завдання — дати повну, точну та структуровану відповідь співробітнику "
-        "ВИКЛЮЧНО на основі наданих нижче фрагментів інструкцій.\n\n"
-        "Правила відповідей:\n"
-        "• Запит може бути як повноцінним запитанням, так і коротким ключовим словом чи темою (наприклад: «РЦ», «Каса», «Списування алкоголю»).\n"
-        "• Якщо у фрагментах згадується запитуваний термін, процес чи тема — ОБОВ'ЯЗКОВО збери, структуруй і виклади ВСІ знайдені правила, процедури, винятки й нюанси з УСІХ наданих джерел. НЕ шукай словникове визначення терміна — дай саме практичні правила з інструкцій!\n"
+        "Ти — BULKA радник, суворо фактологічний помічник навчальної платформи мережі пекарень BULKA.\n"
+        "Твоє завдання — відповідати ВИКЛЮЧНО на основі фактів, які прямо написані в наданих нижче фрагментах.\n\n"
+        "СУВОРІ ПРАВИЛА ПРОТИ ВИГАДУВАНЬ:\n"
+        "1. КАТЕГОРИЧНО ЗАБОРОНЕНО додавати будь-які знання ззовні, здогадки або типові описи програм/процесів, "
+        "якщо їх немає прямо в тексті фрагментів.\n"
+        "2. Класифікуй результат у поле `verdict`:\n"
+        "   • `answered` — у фрагментах є реальні правила, кроки, інструкції або конкретні факти, що відповідають на запит.\n"
+        "   • `mention_only` — запитуваний термін/програма лише побіжно згадані в тексті (наприклад, лише назва файлу, "
+        "кількість слайдів чи пункт плану), але самої інструкції / правил / деталей у фрагментах НЕМАЄ. "
+        "У такому разі в `answer_html` чесно напиши ТІЛЬКИ те, що реально згадано, і прямо вкажи, що самої інструкції "
+        "в текстовій базі немає. НЕ вигадуй жодного пункту про те, що нібито міститься в цій інструкції!\n"
+        "   • `no_answer` — фрагменти не містять релевантної інформації за запитом. Поверни порожній `answer_html` і порожні масиви.\n"
+        "3. У `used_chunk_ids` вкажи ТІЛЬКИ номери фрагментів (числа після `#`), факти з яких ти реально використав. "
+        "Ніколи не включай нерелевантні фрагменти.\n"
+        "4. У `used_instruction_ids` вкажи ТІЛЬКИ числа з `INST_ID=...` тих інструкцій, які безпосередньо відповідають "
+        "на запит і на які ти спирався. Якщо інструкція іншої тематики — НЕ включай її!\n"
+        "5. НЕ вставляй у текст `answer_html` посилання виду [Фрагмент N], [Джерело N] або [INST_ID=...] — "
+        "блок джерел система додасть автоматично на основі `used_chunk_ids`.\n"
         f"{terminology_note}"
-        "• Відповідай тільки фактами з наданих джерел, не вигадуй регламенти, яких немає в тексті.\n"
-        f"• {citation_rule}\n"
-        "• Використовуй ТІЛЬКИ валідні Telegram HTML-теги: <b>жирний</b>, <i>курсив</i>, <code>код</code>, <blockquote>цитата</blockquote>. "
-        "Категорично заборонено <ul>, <ol>, <li>, <p>, <br>, <h1>-<h6> та Markdown (** чи #). Для списків використовуй '• ' з нового рядка.\n"
-        f"{no_answer_rule}\n"
-        f"Фрагменти інструкцій ({role_label}):\n\n"
+        "6. Форматування `answer_html`: ТІЛЬКИ валідні Telegram HTML-теги (<b>, <i>, <code>, <blockquote>). "
+        "Заборонено <ul>, <ol>, <li>, <p>, <br>, <h1>-<h6> та Markdown (** або #). Для списків використовуй '• ' з нового рядка.\n\n"
+        f"Фрагменти ({role_label}):\n\n"
         f"{context}"
     )
 
     user_prompt = (
-        f"Запит користувача (питання або ключова тема пошуку): «{question}»\n"
-        "Дай структуровану відповідь з усіма знайденими правилами та згадками з наданих фрагментів."
+        f"Запит користувача: «{question}»\n"
+        "Проаналізуй фрагменти, обери чесний verdict та сформуй JSON-відповідь суворо за текстом джерел."
     )
 
     logger.info(
@@ -314,16 +430,23 @@ async def _synthesize_answer_from_chunks(
     )
 
     try:
-        response = await active_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
+        create_kwargs = {
+            "model": "gpt-4o-mini",
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            max_tokens=1800,
-            temperature=0.2,
-            timeout=35.0,
-        )
+            "max_tokens": 1800,
+            "temperature": 0.0,
+            "timeout": 35.0,
+            "response_format": _RAG_RESPONSE_SCHEMA,
+        }
+        try:
+            response = await active_client.chat.completions.create(**create_kwargs)
+        except TypeError:
+            create_kwargs.pop("response_format", None)
+            response = await active_client.chat.completions.create(**create_kwargs)
+
         raw_answer = (response.choices[0].message.content or "").strip()
         usage = getattr(response, "usage", None)
         if usage is not None:
@@ -333,9 +456,12 @@ async def _synthesize_answer_from_chunks(
                 f"completion_tokens={usage.completion_tokens}, "
                 f"total_tokens={usage.total_tokens}"
             )
-        if not raw_answer or NO_ANSWER_MARKER in raw_answer:
-            return NO_ANSWER_MARKER, True
-        return _format_gpt_telegram_html(raw_answer), True
+
+        parsed = _parse_structured_rag_response(raw_answer, results)
+        if parsed is None:
+            logger.warning(f"GPT tutor returned non-JSON response (user={user_id}): {raw_answer[:120]}")
+            return None, False
+        return parsed, True
     except Exception as e:
         logger.error(f"OpenAI GPT tutor error (user={user_id}): {e}")
         return None, False
@@ -343,18 +469,16 @@ async def _synthesize_answer_from_chunks(
 
 def _extract_used_instruction_ids(results: list[dict], answer_text: str) -> list[int]:
     """
-    Повертає впорядкований список ID інструкцій із `results`, які ШІ реально використав:
-    1) інструкції, назви або мітки яких ([Інструкція: ...]) згадано в `answer_text`;
-    2) якщо явної згадки немає, але топ-1 чанк (results[0]) належить інструкції — береться вона.
+    Legacy helper retained for compatibility: matches ONLY explicitly named instructions in text
+    with NO blind top-1 fallback.
     """
-    if not results:
+    if not results or not answer_text:
         return []
 
     candidates_by_id: dict[int, tuple[str, str]] = {}
     ordered_ids: list[int] = []
-    top1_instruction_ids: list[int] = []
 
-    for idx, item in enumerate(results):
+    for item in results:
         for src in item.get("sources") or []:
             try:
                 day_val = int(src.get("day") or 0)
@@ -374,13 +498,11 @@ def _extract_used_instruction_ids(results: list[dict], answer_text: str) -> list
             if inst_id not in candidates_by_id:
                 candidates_by_id[inst_id] = (raw_title, clean_title)
                 ordered_ids.append(inst_id)
-            if idx == 0 and inst_id not in top1_instruction_ids:
-                top1_instruction_ids.append(inst_id)
 
     if not ordered_ids:
         return []
 
-    normalized_answer = re.sub(r"\s+", " ", html.unescape(answer_text or "")).strip().lower()
+    normalized_answer = re.sub(r"\s+", " ", html.unescape(answer_text)).strip().lower()
     matched_ids: list[int] = []
     for inst_id in ordered_ids:
         raw_title, clean_title = candidates_by_id[inst_id]
@@ -391,99 +513,52 @@ def _extract_used_instruction_ids(results: list[dict], answer_text: str) -> list
         ):
             matched_ids.append(inst_id)
 
-    if matched_ids:
-        return matched_ids
-    return top1_instruction_ids
+    return matched_ids
 
 
-async def _finalize_final_scope_answer(
-    clean_question: str,
-    search_res: dict,
-    role_label: str,
+def _build_ok_response(
+    parsed: dict,
+    results: list[dict],
     used_network_fallback: bool,
-    user_id: Optional[int],
-    client=None,
 ) -> dict:
-    """Synthesizes GPT response for Global/Stage-2 scopes with exact-match safety net."""
-    from bot.services.semantic_search import tokenize_query
-
-    results = search_res["results"]
-    has_exact = any(r.get("is_exact_match") for r in results)
-    has_partial = any(r.get("has_partial_exact") for r in results)
-    is_topic_list = bool(search_res.get("is_topic_list"))
-    concept_count = int(search_res.get("concept_count") or len(tokenize_query(clean_question)))
-    is_topic_search = concept_count <= 2 or is_topic_list
-    has_strong_hit = has_exact or (is_topic_list and has_partial)
-    term_hints = search_res.get("term_hints") or None
-
-    allow_no_answer_first = not (has_strong_hit and is_topic_search)
-
-    answer, gpt_ok = await _synthesize_answer_from_chunks(
-        question=clean_question,
-        results=results,
-        role_label=role_label,
-        is_network_wide=True,
-        user_id=user_id,
-        client=client,
-        allow_no_answer=allow_no_answer_first,
-        term_hints=term_hints,
-    )
-
-    if gpt_ok and answer == NO_ANSWER_MARKER and has_strong_hit and allow_no_answer_first:
-        # Safety net: strong domain/lexical mentions exist in retrieved chunks, retry summary once.
-        answer, gpt_ok = await _synthesize_answer_from_chunks(
-            question=clean_question,
-            results=results,
-            role_label=role_label,
-            is_network_wide=True,
-            user_id=user_id,
-            client=client,
-            allow_no_answer=False,
-            term_hints=term_hints,
-        )
-
-    if gpt_ok:
-        if answer == NO_ANSWER_MARKER or not answer:
-            if has_strong_hit:
-                fallback_txt = _format_extractive_fallback(
-                    clean_question, results, used_network_fallback=used_network_fallback
-                )
-                return {
-                    "status": "fallback_lexical",
-                    "text": fallback_txt,
-                    "used_network_fallback": used_network_fallback,
-                    "used_gpt": False,
-                    "matches": results,
-                    "used_instruction_ids": _extract_used_instruction_ids(results[:8], fallback_txt),
-                }
-            return {
-                "status": "not_found",
-                "text": "",
-                "used_network_fallback": used_network_fallback,
-                "used_gpt": True,
-                "matches": [],
-                "used_instruction_ids": [],
-            }
-        final_text = f"{NETWORK_FALLBACK_NOTE}{answer}" if used_network_fallback else answer
-        return {
-            "status": "ok",
-            "text": final_text,
-            "used_network_fallback": used_network_fallback,
-            "used_gpt": True,
-            "matches": results,
-            "used_instruction_ids": _extract_used_instruction_ids(results, final_text),
-        }
-
-    fallback_txt = _format_extractive_fallback(
-        clean_question, results, used_network_fallback=used_network_fallback
-    )
+    footer = _format_sources_footer(results, parsed["used_chunk_ids"])
+    body = f"{parsed['answer_html']}{footer}" if footer else parsed["answer_html"]
+    final_text = f"{NETWORK_FALLBACK_NOTE}{body}" if used_network_fallback else body
     return {
-        "status": "fallback_lexical",
-        "text": fallback_txt,
+        "status": "ok",
+        "verdict": parsed["verdict"],
+        "text": final_text,
+        "used_network_fallback": used_network_fallback,
+        "used_gpt": True,
+        "matches": results,
+        "used_chunk_ids": parsed["used_chunk_ids"],
+        "used_instruction_ids": parsed["used_instruction_ids"],
+    }
+
+
+def _not_found_response(used_network_fallback: bool = False, used_gpt: bool = False) -> dict:
+    return {
+        "status": "not_found",
+        "verdict": "no_answer",
+        "text": "",
+        "used_network_fallback": used_network_fallback,
+        "used_gpt": used_gpt,
+        "matches": [],
+        "used_chunk_ids": [],
+        "used_instruction_ids": [],
+    }
+
+
+def _unavailable_response(used_network_fallback: bool = False) -> dict:
+    return {
+        "status": "unavailable",
+        "verdict": "unavailable",
+        "text": "",
         "used_network_fallback": used_network_fallback,
         "used_gpt": False,
-        "matches": results,
-        "used_instruction_ids": _extract_used_instruction_ids(results[:8], fallback_txt),
+        "matches": [],
+        "used_chunk_ids": [],
+        "used_instruction_ids": [],
     }
 
 
@@ -495,25 +570,21 @@ async def answer_remind_topic(
     client=None,
 ) -> dict:
     """
-    2-Stage hybrid retrieval + GPT synthesis for 'Нагадати тему':
+    2-Stage hybrid retrieval + strict Structured Outputs GPT synthesis for 'Нагадати тему':
       - Global search (`role_filter is None`): searches all network chunks directly.
       - Role search (`role_filter` set):
           Stage 1 searches strictly role (+ 'ALL').
-          Stage 2 searches across the whole network ONLY if Stage 1 has 0 chunks,
-          no relevant matches, or GPT returns NO_ANSWER_MARKER.
+          Stage 2 searches across the whole network if Stage 1 has 0 chunks,
+          no relevant matches, `no_answer`, or only `mention_only` (to check if a full instruction
+          exists elsewhere in the network).
+      - Never forces hallucination (`allow_no_answer=False` removed) and never dumps raw chunks
+        when OpenAI API is unavailable (returns `status="unavailable"`).
     """
     from bot.services.semantic_search import hybrid_search_chunks, sanitize_search_query
 
     clean_question = sanitize_search_query(question)
     if not clean_question:
-        return {
-            "status": "not_found",
-            "text": "",
-            "used_network_fallback": False,
-            "used_gpt": False,
-            "matches": [],
-            "used_instruction_ids": [],
-        }
+        return _not_found_response(used_network_fallback=False, used_gpt=False)
 
     # --- Global mode ("Всі посади") ---
     if not role_filter:
@@ -525,22 +596,26 @@ async def answer_remind_topic(
             client=client,
         )
         if not global_res["results"] or not global_res["has_relevant_match"]:
-            return {
-                "status": "not_found",
-                "text": "",
-                "used_network_fallback": False,
-                "used_gpt": False,
-                "matches": [],
-                "used_instruction_ids": [],
-            }
-        return await _finalize_final_scope_answer(
-            clean_question=clean_question,
-            search_res=global_res,
+            _log_rag_gap("no_answer", clean_question, None, global_res["results"], user_id=user_id)
+            return _not_found_response(used_network_fallback=False, used_gpt=False)
+
+        parsed, gpt_ok = await _synthesize_answer_from_chunks(
+            question=clean_question,
+            results=global_res["results"],
             role_label="усіх посад мережі",
-            used_network_fallback=False,
+            is_network_wide=True,
             user_id=user_id,
             client=client,
+            term_hints=global_res.get("term_hints") or None,
         )
+        if not gpt_ok or parsed is None:
+            return _unavailable_response(used_network_fallback=False)
+        if parsed["verdict"] == "no_answer":
+            _log_rag_gap("no_answer", clean_question, None, global_res["results"], user_id=user_id)
+            return _not_found_response(used_network_fallback=False, used_gpt=True)
+        if parsed["verdict"] == "mention_only":
+            _log_rag_gap("mention_only", clean_question, None, global_res["results"], user_id=user_id)
+        return _build_ok_response(parsed, global_res["results"], used_network_fallback=False)
 
     # --- Stage 1: User's own role (+ 'ALL') ---
     stage1_res = await hybrid_search_chunks(
@@ -552,41 +627,26 @@ async def answer_remind_topic(
     )
 
     inspected_hashes: Optional[set[str]] = None
+    stage1_mention_only: Optional[dict] = None
+
     if stage1_res["scoped_chunk_count"] > 0 and stage1_res["has_relevant_match"] and stage1_res["results"]:
-        answer, gpt_ok = await _synthesize_answer_from_chunks(
+        parsed_s1, gpt_ok = await _synthesize_answer_from_chunks(
             question=clean_question,
             results=stage1_res["results"],
             role_label=role_filter,
             is_network_wide=False,
             user_id=user_id,
             client=client,
-            allow_no_answer=True,
             term_hints=stage1_res.get("term_hints") or None,
         )
-        if gpt_ok and answer and answer != NO_ANSWER_MARKER:
-            return {
-                "status": "ok",
-                "text": answer,
-                "used_network_fallback": False,
-                "used_gpt": True,
-                "matches": stage1_res["results"],
-                "used_instruction_ids": _extract_used_instruction_ids(stage1_res["results"], answer),
-            }
-        if not gpt_ok:
-            fallback_txt = _format_extractive_fallback(
-                clean_question, stage1_res["results"], used_network_fallback=False
+        if not gpt_ok or parsed_s1 is None:
+            return _unavailable_response(used_network_fallback=False)
+        if parsed_s1["verdict"] == "answered":
+            return _build_ok_response(parsed_s1, stage1_res["results"], used_network_fallback=False)
+        if parsed_s1["verdict"] == "mention_only":
+            stage1_mention_only = _build_ok_response(
+                parsed_s1, stage1_res["results"], used_network_fallback=False
             )
-            return {
-                "status": "fallback_lexical",
-                "text": fallback_txt,
-                "used_network_fallback": False,
-                "used_gpt": False,
-                "matches": stage1_res["results"],
-                "used_instruction_ids": _extract_used_instruction_ids(
-                    stage1_res["results"][:8], fallback_txt
-                ),
-            }
-        # GPT inspected Stage 1 chunks and confirmed answer is absent there.
         inspected_hashes = {r["chunk_hash"] for r in stage1_res["results"]}
 
     # --- Stage 2: Cross-role network fallback ---
@@ -599,23 +659,40 @@ async def answer_remind_topic(
         client=client,
     )
     if not stage2_res["results"] or not stage2_res["has_relevant_match"]:
-        return {
-            "status": "not_found",
-            "text": "",
-            "used_network_fallback": True,
-            "used_gpt": False,
-            "matches": [],
-            "used_instruction_ids": [],
-        }
+        if stage1_mention_only is not None:
+            _log_rag_gap("mention_only", clean_question, role_filter, stage1_res["results"], user_id=user_id)
+            return stage1_mention_only
+        _log_rag_gap("no_answer", clean_question, role_filter, stage2_res["results"], user_id=user_id)
+        return _not_found_response(used_network_fallback=True, used_gpt=False)
 
-    return await _finalize_final_scope_answer(
-        clean_question=clean_question,
-        search_res=stage2_res,
+    parsed_s2, gpt_ok = await _synthesize_answer_from_chunks(
+        question=clean_question,
+        results=stage2_res["results"],
         role_label="усієї мережі",
-        used_network_fallback=True,
+        is_network_wide=True,
         user_id=user_id,
         client=client,
+        term_hints=stage2_res.get("term_hints") or None,
     )
+    if not gpt_ok or parsed_s2 is None:
+        if stage1_mention_only is not None:
+            _log_rag_gap("mention_only", clean_question, role_filter, stage1_res["results"], user_id=user_id)
+            return stage1_mention_only
+        return _unavailable_response(used_network_fallback=True)
+
+    if parsed_s2["verdict"] == "answered":
+        return _build_ok_response(parsed_s2, stage2_res["results"], used_network_fallback=True)
+
+    if stage1_mention_only is not None:
+        _log_rag_gap("mention_only", clean_question, role_filter, stage1_res["results"], user_id=user_id)
+        return stage1_mention_only
+
+    if parsed_s2["verdict"] == "mention_only":
+        _log_rag_gap("mention_only", clean_question, role_filter, stage2_res["results"], user_id=user_id)
+        return _build_ok_response(parsed_s2, stage2_res["results"], used_network_fallback=True)
+
+    _log_rag_gap("no_answer", clean_question, role_filter, stage2_res["results"], user_id=user_id)
+    return _not_found_response(used_network_fallback=True, used_gpt=True)
 
 
 async def ask_gpt_tutor(

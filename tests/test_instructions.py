@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -567,19 +568,22 @@ class TestInstructionsFeature(unittest.IsolatedAsyncioTestCase):
                 db_path=self.db_path,
                 client=None,
             )
-            self.assertEqual(ans["status"], "fallback_lexical")
-            self.assertFalse(ans["used_network_fallback"])
-            self.assertIn("Інструкція: Аварійне відключення світла", ans["text"])
-            self.assertIn("генератор запускається протягом 3 хвилин", ans["text"])
-            self.assertEqual(ans["used_instruction_ids"], [inst_id])
+            self.assertEqual(ans["status"], "unavailable")
+            self.assertEqual(ans["text"], "")
+            self.assertEqual(ans["used_instruction_ids"], [])
 
-        # Перевіряємо логування instruction_chunks/instruction_sources та інструкції цитування у GPT-промпті
+        # Перевіряємо логування instruction_chunks/instruction_sources та Structured Outputs у GPT-промпті
         captured_messages = []
 
         async def _fake_create(**kwargs):
             captured_messages.append(kwargs["messages"])
             msg_obj = MagicMock()
-            msg_obj.content = "Діяти згідно з [Інструкція: Аварійне відключення світла]."
+            msg_obj.content = json.dumps({
+                "verdict": "answered",
+                "answer_html": "При відключенні світла генератор запускається протягом 3 хвилин.",
+                "used_chunk_ids": [1],
+                "used_instruction_ids": [inst_id],
+            })
             choice = MagicMock()
             choice.message = msg_obj
             resp = MagicMock()
@@ -605,9 +609,10 @@ class TestInstructionsFeature(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gpt_ans["status"], "ok")
             self.assertEqual(gpt_ans["used_instruction_ids"], [inst_id])
             self.assertIn("Інструкція: Аварійне відключення світла", gpt_ans["text"])
+            self.assertIn("📚 <b>Джерела:</b>", gpt_ans["text"])
             self.assertTrue(captured_messages)
             sys_prompt = captured_messages[0][0]["content"]
-            self.assertIn("[Інструкція: Назва теми]", sys_prompt)
+            self.assertIn(f"INST_ID={inst_id}", sys_prompt)
             logged_lines = [call.args[0] for call in mock_ai_logger.info.call_args_list if call.args]
             self.assertTrue(
                 any(
@@ -637,16 +642,16 @@ class TestInstructionsFeature(unittest.IsolatedAsyncioTestCase):
             _extract_used_instruction_ids(fake_results, "Використовуйте правила [Інструкція: Списання товару]."),
             [20],
         )
-        # 2. No explicit citation -> falls back to top-1 if top-1 is instruction
+        # 2. No explicit citation -> NEVER blindly falls back to top-1
         self.assertEqual(
             _extract_used_instruction_ids(fake_results, "Потрібно перевіряти чек."),
-            [10],
+            [],
         )
         # 3. No explicit citation and top-1 is regular material -> []
         mat_first_results = [fake_results[1], fake_results[0]]
         mat_first_only = [{"sources": [{"material_id": 5, "day": 2, "title": "День 2"}]}, fake_results[0]]
         self.assertEqual(_extract_used_instruction_ids(mat_first_only, "Без згадки"), [])
-        self.assertEqual(len(_extract_used_instruction_ids(mat_first_results, "Текст без цитати")), 1)
+        self.assertEqual(_extract_used_instruction_ids(mat_first_results, "Текст без цитати"), [])
 
     async def test_remind_topic_sends_original_document_for_used_instructions(self):
         orig_pdf_path = os.path.join(self.files_dir, "transfer_full.pdf")
@@ -763,7 +768,8 @@ class TestInstructionsFeature(unittest.IsolatedAsyncioTestCase):
                 db_path=self.db_path,
                 client=None,
             )
-            self.assertEqual(ans["used_instruction_ids"], [inst_id])
+            self.assertEqual(ans["status"], "unavailable")
+            self.assertEqual(ans["used_instruction_ids"], [])
 
         # Перевірка форматування контексту у GPT без [Джерело N]
         captured = []
@@ -771,7 +777,12 @@ class TestInstructionsFeature(unittest.IsolatedAsyncioTestCase):
         async def _fake_create(**kwargs):
             captured.append(kwargs["messages"])
             msg_obj = MagicMock()
-            msg_obj.content = "Переміщення товару оформлюється через ТЗД [Інструкція: Інструкція з переміщення товару]."
+            msg_obj.content = json.dumps({
+                "verdict": "answered",
+                "answer_html": "Переміщення товару оформлюється через ТЗД.",
+                "used_chunk_ids": [1],
+                "used_instruction_ids": [inst_id],
+            })
             choice = MagicMock()
             choice.message = msg_obj
             resp = MagicMock()
@@ -793,8 +804,8 @@ class TestInstructionsFeature(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(gpt_ans["used_instruction_ids"], [inst_id])
             sys_prompt = captured[0][0]["content"]
-            self.assertIn("Фрагмент 1 [Інструкція: Інструкція з переміщення товару]:", sys_prompt)
-            self.assertIn("НЕ пиши [Джерело N]", sys_prompt)
+            self.assertIn(f"[Фрагмент #1 | Джерело: Інструкція: Інструкція з переміщення товару | INST_ID={inst_id}]", sys_prompt)
+            self.assertIn("[Джерело N]", sys_prompt)
 
     async def test_meta_question_lists_all_matching_role_pages_and_excludes_topic_noise(self):
         import json as _json

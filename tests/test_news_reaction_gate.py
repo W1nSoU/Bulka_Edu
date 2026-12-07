@@ -203,7 +203,7 @@ class TestNewsReactionGate(unittest.IsolatedAsyncioTestCase):
         """Активний FSMContext (наприклад, проходження тесту) блокується, НЕ очищається і продовжується після реакції."""
         nid = await create_news(text="Термінова новина", require_reaction=True, db_path=self.db_path)
         await record_deliveries_batch(
-            [{"news_id": nid, "user_id": 201, "status": "delivered", "message_id": 601}],
+            [{"news_id": nid, "user_id": 201, "status": "delivered", "message_id": 601, "delivered_at": "2026-01-01 10:00:00"}],
             db_path=self.db_path,
         )
 
@@ -245,8 +245,8 @@ class TestNewsReactionGate(unittest.IsolatedAsyncioTestCase):
         n2 = await create_news(text="Новина 2", require_reaction=True, db_path=self.db_path)
         await record_deliveries_batch(
             [
-                {"news_id": n1, "user_id": 301, "status": "delivered", "message_id": 701},
-                {"news_id": n2, "user_id": 301, "status": "delivered", "message_id": 702},
+                {"news_id": n1, "user_id": 301, "status": "delivered", "message_id": 701, "delivered_at": "2026-01-01 10:00:00"},
+                {"news_id": n2, "user_id": 301, "status": "delivered", "message_id": 702, "delivered_at": "2026-01-01 10:00:00"},
             ],
             db_path=self.db_path,
         )
@@ -390,6 +390,47 @@ class TestNewsReactionGate(unittest.IsolatedAsyncioTestCase):
         cb_toggle.model_copy = lambda update: _make_callback(MAIN_DEVELOPER_ID, update["data"], bot=self.bot)
         await dev_news_toggle_lock_handler(cb_toggle)
         self.assertEqual((await get_news_by_id(nid, db_path=self.db_path))["require_reaction"], 0)
+
+    @patch("bot.news_gate_middleware.get_manager_by_uid", new_callable=AsyncMock, return_value=None)
+    @patch("bot.news_gate_middleware.is_developer_user", new_callable=AsyncMock, return_value=False)
+    async def test_9_min_read_timer_blocks_instant_click_and_allows_after_10s(self, _mock_dev, _mock_mgr):
+        """Перша реакція на обов'язкову новину раніше 10 сек після доставки відхиляється; після 10 сек розблоковує."""
+        import aiosqlite
+        from database.news import get_user_news_reaction
+
+        nid = await create_news(text="Важливе правило", require_reaction=True, db_path=self.db_path)
+        await record_deliveries_batch(
+            [{"news_id": nid, "user_id": 901, "status": "delivered", "message_id": 9001}],
+            db_path=self.db_path,
+        )
+
+        # 1. Миттєвий клік (< 10 сек) блокується з alert, реакція НЕ зберігається, меню лишається заблокованим
+        early_cb = _make_callback(901, f"news_react:{nid}:👍", bot=self.bot, message_id=9001)
+        await news_reaction_handler(early_cb, state=None)
+        early_cb.answer.assert_awaited()
+        alert_text = early_cb.answer.call_args.args[0]
+        self.assertIn("уважно прочитайте новину", alert_text)
+        self.assertTrue(early_cb.answer.call_args.kwargs.get("show_alert"))
+        self.assertIsNone(await get_user_news_reaction(nid, 901, db_path=self.db_path))
+
+        handler = AsyncMock(return_value="MENU_OK")
+        self.assertIsNone(await self.middleware(handler, _make_message(901, "/start", bot=self.bot), {"bot": self.bot}))
+
+        # 2. Після спливу 10 секунд реакція приймається і бот розблоковується
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE news_deliveries SET delivered_at = '2026-01-01 10:00:00' WHERE news_id = ? AND user_id = ?",
+                (nid, 901),
+            )
+            await db.commit()
+
+        valid_cb = _make_callback(901, f"news_react:{nid}:👍", bot=self.bot, message_id=9001)
+        await news_reaction_handler(valid_cb, state=None)
+        self.assertEqual(await get_user_news_reaction(nid, 901, db_path=self.db_path), "👍")
+        self.assertEqual(
+            await self.middleware(handler, _make_message(901, "/start", bot=self.bot), {"bot": self.bot}),
+            "MENU_OK",
+        )
 
 
 if __name__ == "__main__":
