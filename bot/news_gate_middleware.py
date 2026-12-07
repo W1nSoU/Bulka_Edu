@@ -186,71 +186,50 @@ async def send_news_gate_prompt(
     db_path: str = DB_PATH,
 ) -> None:
     """
-    Надсилає користувачу повідомлення про необхідність поставити реакцію:
-    - Намагається зробити reply на збережений message_id новини + кнопка «📩 Показати новину знову».
-    - Якщо оригінальне повідомлення видалене користувачем (або message_id немає),
-      автоматично надсилає саму новину заново з кнопками реакцій.
+    Надсилає користувачу короткий статус-заголовок і одразу показує повну картку
+    наступної обов'язкової новини (фото/відео + текст + кнопки реакцій) прямо внизу чату,
+    без потреби скролити історію вгору.
     """
     news_id = int(pending_item["news_id"])
-    mid = pending_item.get("message_id")
 
-    lines = []
+    header_lines = []
     if prefix_note:
-        lines.append(prefix_note)
-    lines.append("🔒 <b>Доступ до бота тимчасово призупинено</b>")
-    lines.append(
-        "\nОзнайомтесь із новиною та натисніть одну з кнопок-реакцій "
-        "(👍 🔥 😁 ❤️ 🤔) під нею, щоб продовжити роботу."
-    )
+        header_lines.append(prefix_note)
+    else:
+        header_lines.append("🔒 <b>Доступ до бота тимчасово призупинено</b>")
+        header_lines.append(
+            "Ознайомтесь із новиною нижче та натисніть одну з реакцій (👍 🔥 😁 ❤️ 🤔), щоб продовжити роботу."
+        )
     if total_pending > 1:
-        lines.append(f"\n📌 <i>Неопрацьованих обов'язкових новин: <b>{total_pending}</b></i>")
+        header_lines.append(f"📌 <i>Залишилось обов'язкових новин: <b>{total_pending}</b></i>")
 
-    prompt_text = "\n".join(lines)
+    try:
+        await bot.send_message(
+            chat_id=user_id,
+            text="\n".join(header_lines),
+            parse_mode="HTML",
+        )
+        new_mid = await resend_news_to_user(bot, user_id, news_id, db_path=db_path)
+        if new_mid is not None:
+            return
+    except Exception as e:
+        logger.warning(f"[NewsGate] Failed to send inline news card news={news_id} to user={user_id}: {e}")
+
+    # Fallback: якщо не вдалося надіслати картку напряму — даємо кнопку повторного показу
     resend_kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📩 Показати новину знову", callback_data=f"news_resend:{news_id}")]
         ]
     )
-
-    if mid:
-        try:
-            await bot.send_message(
-                chat_id=user_id,
-                text=prompt_text,
-                reply_markup=resend_kb,
-                reply_parameters=ReplyParameters(
-                    message_id=int(mid),
-                    allow_sending_without_reply=False,
-                ),
-                parse_mode="HTML",
-            )
-            return
-        except Exception as e:
-            logger.info(
-                f"[NewsGate] Reply to message_id={mid} failed for user={user_id}, news={news_id} ({e}); resending full news."
-            )
-
-    # Fallback: оригінальне повідомлення новини видалене або недоступне -> надсилаємо новину заново
     try:
-        new_mid = await resend_news_to_user(bot, user_id, news_id, db_path=db_path)
-        short_hint_lines = []
-        if prefix_note:
-            short_hint_lines.append(prefix_note)
-        short_hint_lines.append(
-            "👆 <b>Оберіть одну з реакцій (👍 🔥 😁 ❤️ 🤔) під новиною вище</b>, щоб розблокувати доступ до бота."
-        )
-        if total_pending > 1:
-            short_hint_lines.append(f"📌 <i>Залишилось обов'язкових новин: <b>{total_pending}</b></i>")
-
-        reply_params = ReplyParameters(message_id=int(new_mid), allow_sending_without_reply=True) if new_mid else None
         await bot.send_message(
             chat_id=user_id,
-            text="\n".join(short_hint_lines),
-            reply_parameters=reply_params,
+            text="\n".join(header_lines),
+            reply_markup=resend_kb,
             parse_mode="HTML",
         )
     except Exception as e:
-        logger.warning(f"[NewsGate] Failed to resend news={news_id} to user={user_id}: {e}")
+        logger.warning(f"[NewsGate] Failed fallback prompt news={news_id} to user={user_id}: {e}")
 
 
 class NewsReactionGateMiddleware(BaseMiddleware):
@@ -346,8 +325,7 @@ class NewsReactionGateMiddleware(BaseMiddleware):
         prev_rem = _reminder_cooldown.get(user_id)
         should_send_chat_prompt = True
         if (
-            isinstance(actual_event, CallbackQuery)
-            and prev_rem is not None
+            prev_rem is not None
             and prev_rem[0] == target_news_id
             and (now - prev_rem[1]) < REMINDER_COOLDOWN_SEC
         ):

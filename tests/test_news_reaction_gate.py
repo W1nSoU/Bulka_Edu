@@ -291,16 +291,15 @@ class TestNewsReactionGate(unittest.IsolatedAsyncioTestCase):
             db_path=self.db_path,
         )
 
-        # Перший виклик send_message (спроба reply на видалений 801) падає, наступні проходять і повертають message_id=9500
+        # Бот одразу показує заголовок і картку новини (фото + текст) внизу чату, оновлюючи message_id на 9500
+        header_msg = MagicMock()
+        header_msg.message_id = 9499
         resent_msg = MagicMock()
         resent_msg.message_id = 9500
-        hint_msg = MagicMock()
-        hint_msg.message_id = 9501
         self.bot.send_message = AsyncMock(
             side_effect=[
-                TelegramBadRequest(method=MagicMock(), message="Bad Request: message to be replied not found"),
+                header_msg,
                 resent_msg,
-                hint_msg,
             ]
         )
 
