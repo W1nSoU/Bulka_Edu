@@ -88,6 +88,10 @@ async def init_db():
         await db.execute(
             "UPDATE users SET status = 'Працівник' WHERE role = 'Працівник' AND (status IS NULL OR status = '')"
         )
+        # Міграція: перейменування ролі 'Наглядач' → 'Працівник офісу'
+        await db.execute(
+            "UPDATE users SET role = 'Працівник офісу' WHERE role = 'Наглядач'"
+        )
 
         # Таблиця для відстеження розмов "стажер-керівник"
         await db.execute('''

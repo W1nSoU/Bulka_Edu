@@ -261,7 +261,7 @@ async def _ensure_developer(callback: CallbackQuery, require_main: bool = False,
 
 async def _check_access(callback: CallbackQuery) -> tuple[bool, bool, bool]:
     """
-    Перевіряє доступ для панелі розробника/територіала/наглядача.
+    Перевіряє доступ для панелі розробника/територіала/працівника офісу.
     Повертає кортеж (has_access, is_admin, is_territorial).
     Якщо доступу немає, показує alert.
     """
@@ -386,7 +386,7 @@ def _admin_team_keyboard(is_admin: bool, is_territorial: bool, is_observer: bool
         buttons.append([InlineKeyboardButton(text="👨‍💻 Команда Адміністраторів", callback_data="dev_team_menu")])
         buttons.append([
             InlineKeyboardButton(text="🗺 Територіали", callback_data="dev_territorials_menu"),
-            InlineKeyboardButton(text="👁 Наглядачі", callback_data="dev_observers_menu")
+            InlineKeyboardButton(text="👁 Працівники офісу", callback_data="dev_observers_menu")
         ])
     buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="developer_menu")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -512,7 +512,7 @@ async def developer_menu_callback(callback: CallbackQuery):
     if is_admin:
         caption_text = "🛠 <b>Панель Адміністратора</b>\nОберіть розділ для керування:"
     elif is_observer:
-        caption_text = "👁 <b>Панель Наглядача</b>\nОберіть розділ для перегляду:"
+        caption_text = "👁 <b>Панель Працівника офісу</b>\nОберіть розділ для перегляду:"
     else:
         caption_text = "🛠 <b>Панель Територіала</b>\nОберіть розділ для керування:"
     
@@ -555,7 +555,7 @@ async def dev_main_broadcasts_handler(callback: CallbackQuery):
     has_access, is_admin, is_territorial = await _check_access(callback)
     is_observer = await is_observer_user(callback.from_user.id)
     if not has_access or (not is_admin and not is_observer):
-        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та наглядачам.", show_alert=True)
+        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та працівникам офісу.", show_alert=True)
         return
     await _show_admin_photo_menu(
         callback,
@@ -939,7 +939,7 @@ async def developer_admin_view(callback: CallbackQuery, state: FSMContext):
         
         c_interns = await db.execute(
             "SELECT COUNT(*) FROM users WHERE (status IS NULL OR status != 'Працівник') "
-            "AND (role IS NULL OR role NOT IN ('Керівник', 'Керівник Стажер', 'Територіал', 'Наглядач', 'Developer', 'Адміністратор', 'HR'))"
+            "AND (role IS NULL OR role NOT IN ('Керівник', 'Керівник Стажер', 'Територіал', 'Працівник офісу', 'Наглядач', 'Developer', 'Адміністратор', 'HR'))"
         )
         total_interns = (await c_interns.fetchone())[0]
         
@@ -1405,8 +1405,8 @@ async def _developer_show_users_list(callback: CallbackQuery, users: list, title
             job_title = "Керівник"
         elif display_role == "Територіал":
             job_title = "Територіал"
-        elif display_role == "Наглядач":
-            job_title = "Наглядач"
+        elif display_role in ("Працівник офісу", "Наглядач"):
+            job_title = "Працівник офісу"
         elif is_worker:
             job_title = user.get('role') or "Не вказано"
         else:
@@ -1435,7 +1435,7 @@ async def _developer_show_users_list(callback: CallbackQuery, users: list, title
         e_loc = html.escape(loc_str)
         
         # Формуємо рядок: день показуємо тільки якщо show_day=True і це не привілейована роль / Працівник
-        privileged = display_role in ["Адміністратор", "Dev", "Керівник", "Територіал", "Наглядач"]
+        privileged = display_role in ["Адміністратор", "Dev", "Керівник", "Територіал", "Працівник офісу", "Наглядач"]
         if not show_day or privileged or is_worker:
             status_label = " | Статус: <b>Завершено</b>" if is_worker else ""
             info_line = f"   @{e_username} | Посада: <b>{e_job}</b> | {e_loc}{status_label}"
@@ -4267,7 +4267,7 @@ def _materials_menu_keyboard() -> InlineKeyboardMarkup:
 
 async def _get_dev_material_roles() -> list[str]:
     """Повертає актуальний список посад із таблиці positions для редактора матеріалів."""
-    system_roles = {"Developer", "Адміністратор", "Територіал", "Наглядач"}
+    system_roles = {"Developer", "Адміністратор", "Територіал", "Працівник офісу", "Наглядач"}
     try:
         from database.positions import get_all_positions
         positions = await get_all_positions()
@@ -8621,7 +8621,7 @@ async def dev_survey_preview_look(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-ALL_SURVEY_ROLES = ["Працівник", "Стажер", "Керівник", "Наглядач", "Територіал", "Адміністратор"]
+ALL_SURVEY_ROLES = ["Працівник", "Стажер", "Керівник", "Працівник офісу", "Територіал", "Адміністратор"]
 
 def _build_survey_roles_keyboard(selected_roles: list[str]) -> InlineKeyboardMarkup:
     buttons = []
@@ -9057,7 +9057,7 @@ async def dev_survey_export_xlsx_handler(callback: CallbackQuery):
 
 
 async def _check_news_access(event: CallbackQuery | Message) -> bool:
-    """Перевіряє, чи має користувач права на управління новинами (адміністратор або наглядач)."""
+    """Перевіряє, чи має користувач права на управління новинами (адміністратор або працівник офісу)."""
     user_id = event.from_user.id
     if await is_developer_user(user_id):
         return True
@@ -9069,7 +9069,7 @@ async def _check_news_access(event: CallbackQuery | Message) -> bool:
 async def dev_news_menu_handler(callback: CallbackQuery, state: FSMContext = None):
     """Головне меню управління новинами."""
     if not await _check_news_access(callback):
-        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та наглядачам.", show_alert=True)
+        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та працівникам офісу.", show_alert=True)
         return
 
     if state:
@@ -9100,7 +9100,7 @@ async def dev_news_menu_handler(callback: CallbackQuery, state: FSMContext = Non
 async def dev_news_categories_menu_handler(callback: CallbackQuery, state: FSMContext = None):
     """Меню управління категоріями новин."""
     if not await _check_news_access(callback):
-        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та наглядачам.", show_alert=True)
+        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та працівникам офісу.", show_alert=True)
         return
 
     if state:
@@ -9404,7 +9404,7 @@ async def _show_news_roles_selection(callback: CallbackQuery, state: FSMContext)
         "Стажер",
         "Керівник",
         "Територіал",
-        "Наглядач",
+        "Працівник офісу",
         "Сегеда Олександр Леонідович",
         "Радецький Владислав Леонідович",
         "Адміністратор",
@@ -13462,11 +13462,11 @@ async def developer_add_territorial_finish(callback: CallbackQuery, state: FSMCo
 
 
 # ==============================================================================
-# УПРАВЛІННЯ НАГЛЯДАЧАМИ (ПУНКТ 6)
+# УПРАВЛІННЯ ПРАЦІВНИКАМИ ОФІСУ (ПУНКТ 6)
 # ==============================================================================
 
 async def _build_observers_menu_view(page: int = 0, bot: Optional[Bot] = None, is_observer: bool = False) -> tuple[str, InlineKeyboardMarkup]:
-    """Будує інтерфейс списку наглядачів для адмін-панелі."""
+    """Будує інтерфейс списку працівників офісу для адмін-панелі."""
     observers = await get_all_observers()
     
     PER_PAGE = 6
@@ -13478,13 +13478,13 @@ async def _build_observers_menu_view(page: int = 0, bot: Optional[Bot] = None, i
     paginated_obs = observers[start:start + PER_PAGE]
     
     lines = [
-        f"👁 <b>Команда Наглядачів (всього: {total_count})</b>",
-        "Наглядачі мають доступ лише до перегляду матеріалів та аналітики.",
+        f"👁 <b>Команда Працівників офісу (всього: {total_count})</b>",
+        "Працівники офісу мають доступ лише до перегляду матеріалів та аналітики.",
         ""
     ]
     
     if not observers:
-        lines.append("  <i>У системі поки немає призначених наглядачів.</i>")
+        lines.append("  <i>У системі поки немає призначених працівників офісу.</i>")
     
     buttons = []
     for obs in paginated_obs:
@@ -13513,7 +13513,7 @@ async def _build_observers_menu_view(page: int = 0, bot: Optional[Bot] = None, i
 
 
 async def developer_observers_menu(callback: CallbackQuery):
-    """Показує список наглядачів."""
+    """Показує список працівників офісу."""
     if not await _ensure_developer(callback, allow_observer=True):
         return
     page = 0
@@ -13529,41 +13529,41 @@ async def developer_observers_menu(callback: CallbackQuery):
 
 
 async def developer_observer_create_invite(callback: CallbackQuery):
-    """Генерує одноразовий токен та посилання для нового наглядача."""
+    """Генерує одноразовий токен та посилання для нового працівника офісу."""
     if not await _ensure_developer(callback):
         return
     
     admin_uid = callback.from_user.id
-    token = await generate_token(manager_id=admin_uid, role="Наглядач", expires_in_hours=24)
+    token = await generate_token(manager_id=admin_uid, role="Працівник офісу", expires_in_hours=24)
     bot_info = await callback.bot.get_me()
     bot_username = bot_info.username
     invite_link = f"https://t.me/{bot_username}?start={admin_uid}-{token}"
     
     text = (
-        "👁 <b>Персональне запрошення для Наглядача</b>\n\n"
+        "👁 <b>Персональне запрошення для Працівника офісу</b>\n\n"
         "🔗 <b>Одноразове посилання:</b>\n"
         f"{invite_link}\n\n"
         "⏳ <b>Термін дії:</b> 24 години (на 1 людину).\n"
-        "👤 Надішліть це посилання людині, яку призначаєте Наглядачем.\n"
-        "Після переходу за посиланням користувач введе своє ПІБ та автоматично отримає роль <b>Наглядач</b>."
+        "👤 Надішліть це посилання людині, яку призначаєте Працівником офісу.\n"
+        "Після переходу за посиланням користувач введе своє ПІБ та автоматично отримає роль <b>Працівник офісу</b>."
     )
     
     buttons = [
-        [InlineKeyboardButton(text="⬅️ До списку наглядачів", callback_data="dev_observers_menu")]
+        [InlineKeyboardButton(text="⬅️ До списку працівників офісу", callback_data="dev_observers_menu")]
     ]
     
     await _show_admin_photo_menu(callback, "admin_spus.jpg", text, InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 async def developer_observer_office_invite(callback: CallbackQuery):
-    """Показує активне або генерує нове багаторазове (офісне) посилання для наглядачів на 24 години."""
+    """Показує активне або генерує нове багаторазове (офісне) посилання для працівників офісу на 24 години."""
     if not await _ensure_developer(callback):
         return
 
     admin_uid = callback.from_user.id
     force_regen = callback.data == "dev_obs_regen_office_invite"
 
-    active_tok = await get_active_multi_use_token(role="Наглядач")
+    active_tok = await get_active_multi_use_token(role="Працівник офісу")
     if force_regen and active_tok:
         await revoke_token(active_tok["token"])
         active_tok = None
@@ -13578,12 +13578,12 @@ async def developer_observer_office_invite(callback: CallbackQuery):
     else:
         token = await generate_token(
             manager_id=admin_uid,
-            role="Наглядач",
+            role="Працівник офісу",
             expires_in_hours=24,
             extra_data={"multi_use": True, "used_by_list": []}
         )
         inviter_uid = admin_uid
-        active_tok_new = await get_active_multi_use_token(role="Наглядач")
+        active_tok_new = await get_active_multi_use_token(role="Працівник офісу")
         expires_at_str = active_tok_new.get("expires_at") if active_tok_new else "24 години"
         used_count = 0
         if force_regen:
@@ -13594,27 +13594,27 @@ async def developer_observer_office_invite(callback: CallbackQuery):
     invite_link = f"https://t.me/{bot_username}?start={inviter_uid}-{token}"
 
     text = (
-        "🏢 <b>Спільне посилання для офісу (Наглядачі)</b>\n\n"
+        "🏢 <b>Спільне посилання для офісу (Працівники офісу)</b>\n\n"
         "🔗 <b>Багаторазове посилання:</b>\n"
         f"{invite_link}\n\n"
         f"⏳ <b>Діє до:</b> {expires_at_str} (24 год)\n"
         f"👥 <b>Вже приєдналося за цим посиланням:</b> {used_count} осіб\n"
         "♾ <b>Ліміт переходів:</b> Без обмежень (для всього офісу)\n\n"
-        "📌 Надішліть це посилання у робочий чат офісу. Кожен співробітник, який перейде за ним і введе своє ПІБ, автоматично отримає роль <b>Наглядач</b>.\n"
+        "📌 Надішліть це посилання у робочий чат офісу. Кожен співробітник, який перейде за ним і введе своє ПІБ, автоматично отримає роль <b>Працівник офісу</b>.\n"
         "Ви можете будь-коли зупинити дію посилання кнопкою нижче."
     )
 
     buttons = [
         [InlineKeyboardButton(text="🛑 Деактивувати посилання", callback_data=f"dev_obs_revoke_office_invite:{token}")],
         [InlineKeyboardButton(text="🔄 Перегенерувати нове", callback_data="dev_obs_regen_office_invite")],
-        [InlineKeyboardButton(text="⬅️ До списку наглядачів", callback_data="dev_observers_menu")]
+        [InlineKeyboardButton(text="⬅️ До списку працівників офісу", callback_data="dev_observers_menu")]
     ]
 
     await _show_admin_photo_menu(callback, "admin_spus.jpg", text, InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 async def developer_observer_revoke_office_invite(callback: CallbackQuery):
-    """Ручна деактивація спільного офісного посилання наглядачів."""
+    """Ручна деактивація спільного офісного посилання працівників офісу."""
     if not await _ensure_developer(callback):
         return
 
@@ -13631,7 +13631,7 @@ async def developer_observer_revoke_office_invite(callback: CallbackQuery):
 
 
 async def developer_observer_view(callback: CallbackQuery):
-    """Показує картку наглядача з фото."""
+    """Показує картку працівника офісу з фото."""
     if not await _ensure_developer(callback, allow_observer=True):
         return
     try:
@@ -13642,7 +13642,7 @@ async def developer_observer_view(callback: CallbackQuery):
         
     obs = await get_observer_by_uid(obs_uid)
     if not obs:
-        await callback.answer("Наглядача не знайдено або він вже видалений.", show_alert=True)
+        await callback.answer("Працівника офісу не знайдено або він вже видалений.", show_alert=True)
         return
         
     name, username = await _format_identity(obs["uid"], obs.get("full_name"), obs.get("username"), bot=callback.bot)
@@ -13654,7 +13654,7 @@ async def developer_observer_view(callback: CallbackQuery):
             resp_name = resp_mgr["full_name"]
             
     text = (
-        f"👁 <b>Картка Наглядача</b>\n\n"
+        f"👁 <b>Картка Працівника офісу</b>\n\n"
         f"👤 <b>ПІБ:</b> {html.escape(name)}\n"
         f"🆔 <b>Telegram ID:</b> <code>{obs['uid']}</code>\n"
         f"📱 <b>Username:</b> {html.escape(username)}\n"
@@ -13666,15 +13666,15 @@ async def developer_observer_view(callback: CallbackQuery):
     buttons = []
     if not is_obs:
         buttons.append([InlineKeyboardButton(text="✍️ Редагувати", callback_data=f"dev_obs_edit_menu:{obs_uid}")])
-        buttons.append([InlineKeyboardButton(text="🗑 Видалити наглядача", callback_data=f"dev_obs_del_confirm:{obs_uid}")])
-    buttons.append([InlineKeyboardButton(text="⬅️ До списку наглядачів", callback_data="dev_observers_menu")])
+        buttons.append([InlineKeyboardButton(text="🗑 Видалити працівника офісу", callback_data=f"dev_obs_del_confirm:{obs_uid}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ До списку працівників офісу", callback_data="dev_observers_menu")])
     
     photo_input = await get_user_avatar_input(callback.bot, obs_uid)
     await _send_or_edit_card_photo(callback, photo_input, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 async def developer_observer_delete_confirm(callback: CallbackQuery):
-    """Підтвердження видалення наглядача."""
+    """Підтвердження видалення працівника офісу."""
     if not await _ensure_developer(callback):
         return
     try:
@@ -13685,15 +13685,15 @@ async def developer_observer_delete_confirm(callback: CallbackQuery):
         
     obs = await get_observer_by_uid(obs_uid)
     if not obs:
-        await callback.answer("Наглядача не знайдено.", show_alert=True)
+        await callback.answer("Працівника офісу не знайдено.", show_alert=True)
         return
         
     name, _ = await _format_identity(obs["uid"], obs.get("full_name"))
     
     text = (
-        f"⚠️ <b>Видалення Наглядача</b>\n\n"
-        f"Ви впевнені, що хочете видалити наглядача <b>{html.escape(name)}</b>?\n"
-        f"Користувач втратить доступ до панелі наглядача."
+        f"⚠️ <b>Видалення Працівника офісу</b>\n\n"
+        f"Ви впевнені, що хочете видалити працівника офісу <b>{html.escape(name)}</b>?\n"
+        f"Користувач втратить доступ до панелі працівника офісу."
     )
     
     buttons = [
@@ -13706,7 +13706,7 @@ async def developer_observer_delete_confirm(callback: CallbackQuery):
 
 
 async def developer_observer_delete_do(callback: CallbackQuery):
-    """Виконує видалення наглядача."""
+    """Виконує видалення працівника офісу."""
     if not await _ensure_developer(callback):
         return
     try:
@@ -13716,14 +13716,14 @@ async def developer_observer_delete_do(callback: CallbackQuery):
         return
         
     await delete_observer_by_uid(obs_uid)
-    await callback.answer("✅ Наглядача успішно видалено.", show_alert=True)
+    await callback.answer("✅ Працівника офісу успішно видалено.", show_alert=True)
     text, kb = await _build_observers_menu_view(page=0)
     await _edit_or_answer(callback.message, text, reply_markup=kb)
 
 
 # EDITING OBSERVER (ПІБ)
 async def developer_observer_edit_menu(callback: CallbackQuery, state: FSMContext):
-    """Підменю редагування наглядача."""
+    """Підменю редагування працівника офісу."""
     if not await _ensure_developer(callback, allow_observer=False):
         return
     try:
@@ -13734,12 +13734,12 @@ async def developer_observer_edit_menu(callback: CallbackQuery, state: FSMContex
 
     obs = await get_observer_by_uid(obs_uid)
     if not obs:
-        await callback.answer("Наглядача не знайдено!", show_alert=True)
+        await callback.answer("Працівника офісу не знайдено!", show_alert=True)
         return
 
     await state.clear()
     text = (
-        f"✏️ <b>Редагування наглядача {html.escape(obs.get('full_name') or str(obs_uid))}</b>\n\n"
+        f"✏️ <b>Редагування працівника офісу {html.escape(obs.get('full_name') or str(obs_uid))}</b>\n\n"
         f"Оберіть дію:"
     )
     buttons = [
@@ -13751,7 +13751,7 @@ async def developer_observer_edit_menu(callback: CallbackQuery, state: FSMContex
 
 
 async def dev_obs_change_name_start(callback: CallbackQuery, state: FSMContext):
-    """Початок зміни ПІБ наглядача."""
+    """Початок зміни ПІБ працівника офісу."""
     if not await _ensure_developer(callback, allow_observer=False):
         return
     try:
@@ -13762,14 +13762,14 @@ async def dev_obs_change_name_start(callback: CallbackQuery, state: FSMContext):
 
     obs = await get_observer_by_uid(obs_uid)
     if not obs:
-        await callback.answer("Наглядача не знайдено!", show_alert=True)
+        await callback.answer("Працівника офісу не знайдено!", show_alert=True)
         return
 
     await state.update_data(edit_obs_uid=obs_uid)
     await state.set_state(DeveloperStates.waiting_edit_observer_name)
     await _edit_or_answer(
         callback.message,
-        f"Введіть нове ПІБ для наглядача <b>{html.escape(obs.get('full_name') or '')}</b> (мінімум 2 слова):",
+        f"Введіть нове ПІБ для працівника офісу <b>{html.escape(obs.get('full_name') or '')}</b> (мінімум 2 слова):",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="❌ Скасувати", callback_data=f"dev_obs_edit_menu:{obs_uid}")]
         ])
@@ -13778,7 +13778,7 @@ async def dev_obs_change_name_start(callback: CallbackQuery, state: FSMContext):
 
 
 async def dev_obs_change_name_process(message: Message, state: FSMContext):
-    """Обробка нового ПІБ наглядача."""
+    """Обробка нового ПІБ працівника офісу."""
     data = await state.get_data()
     obs_uid = data.get("edit_obs_uid")
     if not obs_uid:
@@ -13798,9 +13798,9 @@ async def dev_obs_change_name_process(message: Message, state: FSMContext):
     await update_observer_name(obs_uid, new_name)
     await state.clear()
     await message.answer(
-        f"✅ ПІБ наглядача успішно змінено на <b>{html.escape(new_name)}</b>!",
+        f"✅ ПІБ працівника офісу успішно змінено на <b>{html.escape(new_name)}</b>!",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ До картки наглядача", callback_data=f"dev_obs_view:{obs_uid}")]
+            [InlineKeyboardButton(text="⬅️ До картки працівника офісу", callback_data=f"dev_obs_view:{obs_uid}")]
         ])
     )
 

@@ -64,6 +64,7 @@ RAFFLE_ROLES = [
     "Працівник",
     "Стажер",
     "Керівник",
+    "Працівник офісу",
     "Наглядач",
     "Територіал",
     "Адміністратор",
@@ -213,7 +214,7 @@ async def _send_raffle_media_card(
 async def dev_raffles_menu_handler(callback: CallbackQuery, state: FSMContext):
     """Головне меню управління розіграшами в розділі Розсилки."""
     if not await _check_raffle_read_access(callback):
-        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та наглядачам.", show_alert=True)
+        await callback.answer("⛔️ Доступ дозволено лише адміністраторам та працівникам офісу.", show_alert=True)
         return
 
     await state.clear()

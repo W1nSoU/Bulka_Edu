@@ -65,7 +65,7 @@ class TestNewsRolesSehedaRadetskiy(unittest.IsolatedAsyncioTestCase):
     async def test_observer_role_excludes_seheda_and_radetskiy(self):
         with patch("database.managers.MANAGERS_DB_PATH", self.managers_db_path):
             recipients = await get_matching_news_recipients(
-                roles=["Наглядач"],
+                roles=["Працівник офісу"],
                 target_city="all",
                 db_path=self.db_path
             )
@@ -102,7 +102,7 @@ class TestNewsRolesSehedaRadetskiy(unittest.IsolatedAsyncioTestCase):
     async def test_observer_plus_radetskiy_includes_both_without_seheda(self):
         with patch("database.managers.MANAGERS_DB_PATH", self.managers_db_path):
             recipients = await get_matching_news_recipients(
-                roles=["Наглядач", "Радецький Владислав Леонідович"],
+                roles=["Працівник офісу", "Радецький Владислав Леонідович"],
                 target_city="all",
                 db_path=self.db_path
             )
@@ -148,7 +148,7 @@ class TestNewsRolesSehedaRadetskiy(unittest.IsolatedAsyncioTestCase):
         self.assertIn("⬜️ Стажер", button_texts)
         self.assertIn("⬜️ Керівник", button_texts)
         self.assertIn("⬜️ Територіал", button_texts)
-        self.assertIn("⬜️ Наглядач", button_texts)
+        self.assertIn("⬜️ Працівник офісу", button_texts)
         self.assertIn("✅ Сегеда Олександр Леонідович", button_texts)
         self.assertIn("⬜️ Радецький Владислав Леонідович", button_texts)
         self.assertIn("⬜️ Адміністратор", button_texts)

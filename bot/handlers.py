@@ -276,8 +276,8 @@ async def start_menu(message: types.Message, state: FSMContext):
         u_role = existing_user["role"]
         from database.users import MANAGEMENT_ROLES
         if u_role in MANAGEMENT_ROLES and not (is_manager or is_territorial or is_developer or is_hr or is_observer):
-            # Якщо користувач у users.db має роль Наглядач, автоматично відновлюємо його статус у managers.db
-            if u_role == "Наглядач":
+            # Якщо користувач у users.db має роль Працівник офісу, автоматично відновлюємо його статус у managers.db
+            if u_role in ("Працівник офісу", "Наглядач"):
                 from database.managers import add_observer
                 logger.info(f"🔄 Auto-syncing observer {user_id} from users.db to managers.db")
                 await add_observer(user_id, existing_user["full_name"] or message.from_user.full_name or "", message.from_user.username)
@@ -375,7 +375,7 @@ async def show_observer_main_menu(
     force_new_message: bool = False,
 ) -> None:
     caption = (
-        "👁 <b>Панель управління BULKA (Наглядач)</b>\n\n"
+        "👁 <b>Панель управління BULKA (Працівник офісу)</b>\n\n"
         "Вітаємо в системі! Оберіть дію:"
     )
     has_active_raffle = await _check_has_active_raffle(message)
@@ -688,7 +688,7 @@ def _validate_invite_payload(role: Optional[str], city: Optional[str]) -> tuple[
             "Системні ролі (Адміністратор / Developer) призначаються виключно Адміністраторами бота "
             "і не можуть видаватися через стажерське посилання."
         )
-    if role in ["Наглядач", "Територіал", "Керівник", "Керівник Стажер"]:
+    if role in ["Працівник офісу", "Наглядач", "Територіал", "Керівник", "Керівник Стажер"]:
         return True, None
     if not is_valid_role(role):
         return False, (
@@ -2191,15 +2191,15 @@ async def observer_profile_handler(callback: CallbackQuery):
         (manager_info.get("full_name") if manager_info else None)
         or (user_details.get("full_name") if user_details else None)
         or callback.from_user.full_name
-        or "Наглядач"
+        or "Працівник офісу"
     )
     username = callback.from_user.username or (user_details.get("username") if user_details else None) or "немає"
     username_str = f"@{username}" if username and username != "немає" else "немає"
     
     text = (
-        f"🍞 <b>Профіль наглядача BULKA</b> 🍞\n\n"
+        f"🍞 <b>Профіль працівника офісу BULKA</b> 🍞\n\n"
         f"👤 <b>{html.escape(full_name)}</b> ({username_str})\n"
-        f"💼 Посада: <b>Наглядач</b>\n\n"
+        f"💼 Посада: <b>Працівник офісу</b>\n\n"
         f"📊 <b>Загальна статистика мережі:</b>\n"
         f"— Всього зареєстровано: <b>{total_users}</b>\n"
         f"— Активних стажерів: <b>{interns_count}</b>\n"
@@ -2209,7 +2209,7 @@ async def observer_profile_handler(callback: CallbackQuery):
     )
     
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Меню наглядача", callback_data="developer_menu")],
+        [InlineKeyboardButton(text="📋 Меню працівника офісу", callback_data="developer_menu")],
         [InlineKeyboardButton(text="🏠 В головне меню", callback_data="main_menu")]
     ])
     
@@ -2685,7 +2685,7 @@ async def process_registration_full_name(message: types.Message, state: FSMConte
     user_id = message.from_user.id
     username = message.from_user.username
 
-    if role == "Наглядач":
+    if role in ("Працівник офісу", "Наглядач"):
         await register_user(user_id, username=username, full_name=full_name)
         await add_observer(user_id, full_name, username, responsible_uid=manager_id)
         if token:
@@ -2696,7 +2696,7 @@ async def process_registration_full_name(message: types.Message, state: FSMConte
                 invite_type_label = "Спільне посилання для офісу" if is_multi else "Персональне одноразове"
                 uname_str = f" (@{html.escape(username)})" if username else ""
                 report_text = (
-                    f"👁 <b>Новий Наглядач приєднався!</b>\n\n"
+                    f"👁 <b>Новий Працівник офісу приєднався!</b>\n\n"
                     f"👤 <b>ПІБ:</b> {html.escape(full_name)}{uname_str}\n"
                     f"🆔 <b>Telegram ID:</b> <code>{user_id}</code>\n"
                     f"🔗 <b>Тип запрошення:</b> {invite_type_label}"
@@ -2705,7 +2705,7 @@ async def process_registration_full_name(message: types.Message, state: FSMConte
             except Exception as exc:
                 from bot.services.logger import get_logger
                 get_logger().warning(f"Could not notify admin {manager_id} about observer registration: {exc}")
-        await message.answer(f"Вітаємо, {full_name}! Реєстрацію Наглядача успішно завершено. 👁✅")
+        await message.answer(f"Вітаємо, {full_name}! Реєстрацію Працівника офісу успішно завершено. 👁✅")
         await show_observer_main_menu(message, allow_edit=False, force_new_message=True)
         await state.clear()
         return

@@ -83,6 +83,7 @@ RESERVED_SYSTEM_ROLES_LOWER = {
     "developer",
     "dev",
     "територіал",
+    "працівник офісу",
     "наглядач",
     "hr",
 }

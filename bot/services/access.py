@@ -36,7 +36,7 @@ async def is_privileged_user(user_id: int) -> bool:
 async def get_display_role(user_id: int) -> str:
     """
     Повертає стандартизовану роль користувача для відображення.
-    Можливі значення: 'Адміністратор', 'Керівник', 'Наглядач', 'Територіал', 'Стажер'.
+    Можливі значення: 'Адміністратор', 'Керівник', 'Працівник офісу', 'Територіал', 'Стажер'.
     """
     if user_id == MAIN_DEVELOPER_ID:
         return "Адміністратор"
@@ -52,7 +52,7 @@ async def get_display_role(user_id: int) -> str:
         return "Територіал"
 
     if await is_observer_user(user_id):
-        return "Наглядач"
+        return "Працівник офісу"
 
     # Не є жодним із привілейованих — стажер
     return "Стажер"

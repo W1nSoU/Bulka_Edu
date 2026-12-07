@@ -9,7 +9,7 @@ def main_menu_keyboard(is_new_user=False, is_manager=False, is_hr=False, is_deve
     Якщо is_manager=True, показує меню для керівника.
     Якщо is_hr=True, додає кнопку Панелі керівника.
     Якщо is_territorial=True, додає кнопку Панелі Територіала.
-    Якщо is_observer=True, додає кнопку Панелі Наглядача.
+    Якщо is_observer=True, додає кнопку Панелі Працівника офісу.
     Якщо has_active_raffle=True, додає кнопку участі в активному розіграші.
     """
     if is_observer or is_developer or is_territorial:

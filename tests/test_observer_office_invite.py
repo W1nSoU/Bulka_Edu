@@ -68,13 +68,13 @@ class TestObserverOfficeInvite(unittest.IsolatedAsyncioTestCase):
         admin_uid = 999001
         token = await tokens_mod.generate_token(
             manager_id=admin_uid,
-            role="Наглядач",
+            role="Працівник офісу",
             expires_in_hours=24,
             extra_data={"multi_use": True, "used_by_list": []},
         )
 
         # Перевіряємо активний багаторазовий токен (0 використань)
-        active = await tokens_mod.get_active_multi_use_token("Наглядач")
+        active = await tokens_mod.get_active_multi_use_token("Працівник офісу")
         self.assertIsNotNone(active)
         self.assertEqual(active["token"], token)
         self.assertEqual(active["used_count"], 0)
@@ -89,7 +89,7 @@ class TestObserverOfficeInvite(unittest.IsolatedAsyncioTestCase):
         for uid, full_name, uname in office_users:
             tdata = await tokens_mod.get_token_data(token)
             self.assertEqual(tdata["status"], "ok")
-            self.assertEqual(tdata["role"], "Наглядач")
+            self.assertEqual(tdata["role"], "Працівник офісу")
             self.assertTrue(tdata["extra_data"].get("multi_use"))
 
             await users_mod.register_user(uid, username=uname, full_name=full_name)
@@ -99,10 +99,10 @@ class TestObserverOfficeInvite(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await managers_mod.is_observer_user(uid))
 
             user_row = await users_mod.get_user_details(uid)
-            self.assertEqual(user_row["role"], "Наглядач")
+            self.assertEqual(user_row["role"], "Працівник офісу")
 
         # Після 3 реєстрацій токен досі активний і показує used_count == 3
-        active_after = await tokens_mod.get_active_multi_use_token("Наглядач")
+        active_after = await tokens_mod.get_active_multi_use_token("Працівник офісу")
         self.assertIsNotNone(active_after)
         self.assertEqual(active_after["token"], token)
         self.assertEqual(active_after["used_count"], 3)
@@ -117,13 +117,13 @@ class TestObserverOfficeInvite(unittest.IsolatedAsyncioTestCase):
         # Після деактивації токен більше не дійсний
         tdata_revoked = await tokens_mod.get_token_data(token)
         self.assertEqual(tdata_revoked["status"], "expired")
-        self.assertIsNone(await tokens_mod.get_active_multi_use_token("Наглядач"))
+        self.assertIsNone(await tokens_mod.get_active_multi_use_token("Працівник офісу"))
 
     async def test_single_use_observer_token_locks_after_first_use(self):
         admin_uid = 999001
         token = await tokens_mod.generate_token(
             manager_id=admin_uid,
-            role="Наглядач",
+            role="Працівник офісу",
             expires_in_hours=24,
         )
 
@@ -204,7 +204,7 @@ class TestObserverOfficeInvite(unittest.IsolatedAsyncioTestCase):
         admin_uid = 999003
         token = await tokens_mod.generate_token(
             manager_id=admin_uid,
-            role="Наглядач",
+            role="Працівник офісу",
             expires_in_hours=24,
             extra_data={"multi_use": True, "used_by_list": []}
         )
@@ -213,7 +213,7 @@ class TestObserverOfficeInvite(unittest.IsolatedAsyncioTestCase):
         lower_token = f"  {token.lower()} \n"
         data_lower = await tokens_mod.get_token_data(lower_token)
         self.assertEqual(data_lower.get("status"), "ok")
-        self.assertEqual(data_lower.get("role"), "Наглядач")
+        self.assertEqual(data_lower.get("role"), "Працівник офісу")
 
         # 2. Використання токена у нижньому регістрі
         used_ok = await tokens_mod.use_token(lower_token, 777001)

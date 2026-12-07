@@ -717,6 +717,7 @@ FORBIDDEN_MANAGER_ASSIGN_ROLES_LOWER = {
     "керівник",
     "керівник стажер",
     "територіал",
+    "працівник офісу",
     "наглядач",
     "developer",
     "dev",

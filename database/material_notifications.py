@@ -113,7 +113,7 @@ async def _collect_recipients_for_role(role: str) -> List[Dict[str, Any]]:
             async with db.execute(
                 '''
                 SELECT uid FROM managers
-                WHERE process = 'Наглядач' AND (status IS NULL OR status != 'fired')
+                WHERE process IN ('Працівник офісу', 'Наглядач') AND (status IS NULL OR status != 'fired')
                 '''
             ) as cursor:
                 async for row in cursor:

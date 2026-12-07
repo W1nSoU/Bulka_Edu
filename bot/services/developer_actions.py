@@ -80,7 +80,7 @@ async def get_user_days_report(user_id: int, bot: Optional[Bot] = None) -> str:
 
     # Визначаємо реальну роль — перш за все через managers.db (Керівник/Наглядач/Територіал/Адміністратор)
     display_role = await get_display_role(user_id)
-    privileged_roles = {"Адміністратор", "Dev", "Керівник", "Наглядач", "Територіал"}
+    privileged_roles = {"Адміністратор", "Dev", "Керівник", "Працівник офісу", "Наглядач", "Територіал"}
 
     if display_role in privileged_roles:
         # Для привілейованих — посада = їхня роль, дні навчання не показуємо

@@ -263,7 +263,7 @@ async def get_matching_survey_recipients(
 ) -> List[int]:
     """
     Повертає список Telegram user_id діючих користувачів, які підпадають під умови опитування:
-    - target_roles: підмножина ['Працівник', 'Стажер', 'Керівник', 'Територіал', 'Наглядач', 'Адміністратор']
+    - target_roles: підмножина ['Працівник', 'Стажер', 'Керівник', 'Територіал', 'Працівник офісу', 'Адміністратор']
     - target_city: назва міста або None / 'ALL' (для всіх міст)
     """
     matched_uids = set()
@@ -279,7 +279,7 @@ async def get_matching_survey_recipients(
             query = """
                 SELECT user_id FROM users
                 WHERE status = 'Працівник'
-                  AND (role IS NULL OR role NOT IN ('Адміністратор', 'Developer', 'Dev', 'Наглядач'))
+                  AND (role IS NULL OR role NOT IN ('Адміністратор', 'Developer', 'Dev', 'Працівник офісу', 'Наглядач'))
             """
             params: List[Any] = []
             if city_filter:
@@ -333,9 +333,9 @@ async def get_matching_survey_recipients(
             except Exception:
                 pass
 
-        # 4. Наглядачі: managers.db WHERE process = 'Наглядач' або users WHERE role = 'Наглядач'
-        if "Наглядач" in target_roles:
-            query = "SELECT user_id FROM users WHERE role = 'Наглядач'"
+        # 4. Працівники офісу: managers.db WHERE process IN ('Працівник офісу', 'Наглядач') або users WHERE role IN (...)
+        if "Працівник офісу" in target_roles or "Наглядач" in target_roles:
+            query = "SELECT user_id FROM users WHERE role IN ('Працівник офісу', 'Наглядач')"
             params = []
             if city_filter:
                 query += " AND city = ?"
@@ -347,7 +347,7 @@ async def get_matching_survey_recipients(
             from database.managers import MANAGERS_DB_PATH
             try:
                 async with aiosqlite.connect(MANAGERS_DB_PATH) as m_db:
-                    query = "SELECT uid FROM managers WHERE process = 'Наглядач' AND (status = 'active' OR status IS NULL)"
+                    query = "SELECT uid FROM managers WHERE process IN ('Працівник офісу', 'Наглядач') AND (status = 'active' OR status IS NULL)"
                     params = []
                     if city_filter:
                         query += " AND city = ?"

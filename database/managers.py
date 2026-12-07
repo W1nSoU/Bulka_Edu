@@ -47,6 +47,9 @@ async def init_managers_db():
         if 'fired_at' not in columns:
             await db.execute("ALTER TABLE managers ADD COLUMN fired_at TIMESTAMP DEFAULT NULL")
 
+        # Міграція: перейменування ролі 'Наглядач' → 'Працівник офісу'
+        await db.execute("UPDATE managers SET process = 'Працівник офісу' WHERE process = 'Наглядач'")
+
         # Автоматично додаємо/синхронізуємо MAIN_DEVELOPER_ID як Developer
         try:
             from bot.config import MAIN_DEVELOPER_ID
@@ -886,42 +889,42 @@ async def transfer_shop_users_to_manager(city: str, shop_names: list[str], targe
 
 
 async def get_all_observers() -> list[dict]:
-    """Отримує список всіх активних наглядачів (process='Наглядач')."""
+    """Отримує список всіх активних працівників офісу (process='Працівник офісу')."""
     managers = await get_all_managers()
     return [
         m for m in managers
-        if m.get("process") == "Наглядач" and (m.get("status") == "active" or m.get("status") is None)
+        if m.get("process") in ("Працівник офісу", "Наглядач") and (m.get("status") == "active" or m.get("status") is None)
     ]
 
 async def is_observer_user(user_id: int) -> bool:
-    """Перевіряє, чи користувач є активним наглядачем."""
+    """Перевіряє, чи користувач є активним працівником офісу."""
     async with aiosqlite.connect(MANAGERS_DB_PATH) as db:
         cursor = await db.execute(
-            "SELECT uid FROM managers WHERE uid = ? AND process = 'Наглядач' AND (status = 'active' OR status IS NULL)",
+            "SELECT uid FROM managers WHERE uid = ? AND process IN ('Працівник офісу', 'Наглядач') AND (status = 'active' OR status IS NULL)",
             (user_id,)
         )
         return bool(await cursor.fetchone())
 
 async def get_observer_by_uid(uid: int) -> dict | None:
-    """Отримує дані наглядача за UID."""
+    """Отримує дані працівника офісу за UID."""
     manager = await get_manager_by_uid(uid)
-    if manager and manager.get("process") == "Наглядач" and (manager.get("status") == "active" or manager.get("status") is None):
+    if manager and manager.get("process") in ("Працівник офісу", "Наглядач") and (manager.get("status") == "active" or manager.get("status") is None):
         return manager
     return None
 
 async def add_observer(uid: int, full_name: str, username: str | None, responsible_uid: int | None = None) -> bool:
-    """Додає або оновлює наглядача в базі managers та синхронізує роль у таблиці users."""
+    """Додає або оновлює працівника офісу в базі managers та синхронізує роль у таблиці users."""
     await add_manager(
         uid=uid,
         username=username or "",
         full_name=full_name,
-        process="Наглядач",
+        process="Працівник офісу",
         responsible_uid=responsible_uid
     )
     try:
         async with aiosqlite.connect(DB_PATH) as u_db:
             await u_db.execute(
-                "UPDATE users SET role = 'Наглядач', manager_id = COALESCE(?, manager_id) WHERE user_id = ?",
+                "UPDATE users SET role = 'Працівник офісу', manager_id = COALESCE(?, manager_id) WHERE user_id = ?",
                 (responsible_uid, uid)
             )
             await u_db.commit()
@@ -930,7 +933,7 @@ async def add_observer(uid: int, full_name: str, username: str | None, responsib
     return True
 
 async def delete_observer_by_uid(uid: int) -> bool:
-    """Видаляє наглядача з бази managers та очищає пов'язані дані."""
+    """Видаляє працівника офісу з бази managers та очищає пов'язані дані."""
     await delete_manager_by_uid(uid, cascade_user=True)
     return True
 
@@ -938,7 +941,7 @@ async def delete_observer_by_uid(uid: int) -> bool:
 async def is_user_without_store_manager(user: dict) -> bool:
     """
     Визначає, чи у користувача немає активного керівника магазину:
-    1. Користувачі з керівними ролями (Керівник, Наглядач, Територіал, Developer тощо) виключаються.
+    1. Користувачі з керівними ролями (Керівник, Працівник офісу, Територіал, Developer тощо) виключаються.
     2. manager_id відсутній (None)
     3. АБО manager_id є ID Територіала (закріплений на територіала тимчасово через відсутність керівника)
     4. АБО для магазину користувача в його місті немає активного керівника в managers.

@@ -85,13 +85,15 @@ async def init_tokens_db():
             except sqlite3.OperationalError:
                 await db.execute("ALTER TABLE tokens ADD COLUMN transfer_on_reg INTEGER DEFAULT 0")
                 print(f"Додано колонку transfer_on_reg до таблиці tokens")
+            # Міграція: перейменування ролі 'Наглядач' → 'Працівник офісу'
+            await db.execute("UPDATE tokens SET role = 'Працівник офісу' WHERE role = 'Наглядач'")
                 
         await db.commit()
     # print(f"База токенів ініціалізована за шляхом: {TOKENS_DB_PATH}")
 
 async def generate_token(manager_id, role, city=None, shop=None, expires_in_hours=24, extra_data=None, transfer_on_reg=0):
     """
-    Створює новий токен для запрошення (стажера, керівника, територіала, наглядача)
+    Створює новий токен для запрошення (стажера, керівника, територіала, працівника офісу)
     
     Args:
         manager_id: ID керівника/адміна, який запрошує
@@ -304,7 +306,7 @@ async def use_token(token, user_id):
         return True
 
 
-async def get_active_multi_use_token(role: str = "Наглядач") -> dict | None:
+async def get_active_multi_use_token(role: str = "Працівник офісу") -> dict | None:
     """
     Шукає активний багаторазовий (офісний) токен для вказаної ролі.
     Повертає словник із даними токена або None, якщо активного немає.

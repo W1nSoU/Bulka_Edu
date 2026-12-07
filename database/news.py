@@ -300,7 +300,7 @@ async def get_matching_news_recipients(
     """
     Повертає список унікальних telegram user_id для розсилки новини.
     Виключає звільнених (status == 'fired' у managers.db) та неактивних користувачів.
-    При виборі ролі 'Наглядач' Сегеда (440984923) та Радецький (201151447) виключаються,
+    При виборі ролі 'Працівник офісу' Сегеда (440984923) та Радецький (201151447) виключаються,
     і отримують новину ТІЛЬКИ якщо їхні кнопки 'Сегеда' / 'Радецький' обрано окремо.
     """
     from database.surveys import get_matching_survey_recipients
@@ -311,7 +311,7 @@ async def get_matching_news_recipients(
     recipients = await get_matching_survey_recipients(base_roles, target_city, db_path=db_path)
     recipients_set = set(recipients)
 
-    # За замовчуванням Сегеда та Радецький НЕ отримують новини наглядачів
+    # За замовчуванням Сегеда та Радецький НЕ отримують новини працівників офісу
     recipients_set.difference_update(EXCLUDED_OBSERVER_IDS)
 
     # Додаємо Сегеду та Радецького лише якщо вони обрані явно
@@ -791,7 +791,7 @@ async def get_weekly_news_report_data(
 
 async def get_news_report_recipient_ids() -> List[int]:
     """
-    Повертає унікальний список Telegram user_id усіх Адміністраторів та активних Наглядачів,
+    Повертає унікальний список Telegram user_id усіх Адміністраторів та активних Працівників офісу,
     які мають право отримувати тижневий звіт по новинах.
     """
     from database.managers import MANAGERS_DB_PATH, get_all_developers
@@ -812,7 +812,7 @@ async def get_news_report_recipient_ids() -> List[int]:
             async with db.execute(
                 """
                 SELECT uid FROM managers
-                WHERE process = 'Наглядач' AND (status IS NULL OR status != 'fired')
+                WHERE process IN ('Працівник офісу', 'Наглядач') AND (status IS NULL OR status != 'fired')
                 """
             ) as cursor:
                 async for row in cursor:

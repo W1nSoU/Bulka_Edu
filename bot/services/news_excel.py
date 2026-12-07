@@ -734,7 +734,7 @@ async def generate_weekly_news_report_xlsx(
 async def auto_weekly_news_report_sender(bot, days: int = 7) -> int:
     """
     Автоматично формує та розсилає тижневий Excel-звіт по всіх новинах
-    усім Адміністраторам та активним Наглядачам (щопонеділка о 09:00).
+    усім Адміністраторам та активним Працівникам офісу (щопонеділка о 09:00).
     Повертає кількість успішно надісланих повідомлень.
     """
     from aiogram.types import BufferedInputFile
@@ -746,7 +746,7 @@ async def auto_weekly_news_report_sender(bot, days: int = 7) -> int:
 
     recipients = await get_news_report_recipient_ids()
     if not recipients:
-        logger.warning("⚠️ Не знайдено отримувачів (Адміни/Наглядачі) для тижневого звіту по новинах.")
+        logger.warning("⚠️ Не знайдено отримувачів (Адміни/Працівники офісу) для тижневого звіту по новинах.")
         return 0
 
     caption = format_weekly_news_summary_caption(report_data)
