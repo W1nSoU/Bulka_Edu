@@ -59,6 +59,8 @@ exports/
 # Private Life, Personal AI & Memory
 # ==========================================
 AI/
+YT_Splinter/
+stream_loader/
 .agents/
 .agent/
 private_server/

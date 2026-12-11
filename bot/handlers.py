@@ -5,7 +5,7 @@ from aiogram import Dispatcher, types
 from typing import List, Optional
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile, InputMediaPhoto, Message, ErrorEvent
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from bot.state import get_progress, get_available_day, user_progress, initialize_user_progress, SearchStates
 from bot.keyboards import main_menu_keyboard, learning_menu_keyboard, manager_menu_keyboard, get_pagination_keyboard
 from bot.config import DAYS_TOTAL, TIMEZONE
@@ -80,6 +80,7 @@ class RegistrationStates(StatesGroup):
     waiting_for_full_name = State()
 
 async def start_menu(message: types.Message, state: FSMContext):
+    await state.clear()
     raw_text = message.text or ""
     args = raw_text.split()[1:] if len(raw_text.split()) > 1 else []
     user_id = message.from_user.id
@@ -3152,6 +3153,9 @@ def register_handlers(dp: Dispatcher):
     # Register global error handler
     dp.error.register(global_error_handler)
 
+    # 0. Global /start command (always resets FSM state before developer/manager inputs)
+    dp.message.register(start_menu, Command("start"), StateFilter("*"))
+
     # 1. Developer & Admin menus (Priority)
     register_developer_menu_handlers(dp)
     from bot.menus.manager import register_manager_handlers
@@ -3160,7 +3164,6 @@ def register_handlers(dp: Dispatcher):
     register_survey_taking_handlers(dp)
 
     # 2. Main handlers
-    dp.message.register(start_menu, Command("start"))
     dp.message.register(process_registration_full_name, RegistrationStates.waiting_for_full_name)
     dp.callback_query.register(news_reaction_handler, lambda c: c.data and c.data.startswith("news_react:"))
     dp.callback_query.register(news_resend_handler, lambda c: c.data and c.data.startswith("news_resend:"))

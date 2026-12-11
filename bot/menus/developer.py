@@ -6032,6 +6032,9 @@ async def developer_process_fix_page(message: Message, state: FSMContext):
     else:
         # Text content logic
         input_text = message.caption if message.caption is not None else message.text
+        if input_text and input_text.strip().startswith("/"):
+            await message.answer("⚠️ Команди (починаються з `/`) не зберігаються як текст матеріалу. Натисніть «❌ Скасувати» або введіть звичайний текст.")
+            return
         if (input_text is None or not input_text.strip()) and not message.photo:
             await message.answer("⚠️ Повідомлення порожнє (немає тексту чи фото).")
             return
@@ -6124,15 +6127,12 @@ def _get_dev_pagination_keyboard(current_page, total_pages, material_id, day, co
 
     # Action buttons: on the last page OR if there is only 1 page
     back_cb = "dev_photos_menu" if content_type == "photo_files" else f"dev_mat_type|{content_type}"
-    if current_page == total_pages - 1:
-        if not is_observer:
-            buttons.append([InlineKeyboardButton(text="➕ Додати навчання", callback_data=f"dev_mat_edit|{content_type}")])
-            if content_type == "text":
-                buttons.append([InlineKeyboardButton(text="🗑 Замінити все навчання", callback_data=f"dev_mat_replace_all|{content_type}")])
-        buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
-    elif is_observer:
-        buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
-    
+    if current_page == total_pages - 1 and not is_observer:
+        buttons.append([InlineKeyboardButton(text="➕ Додати навчання", callback_data=f"dev_mat_edit|{content_type}")])
+        if content_type == "text":
+            buttons.append([InlineKeyboardButton(text="🗑 Замінити все навчання", callback_data=f"dev_mat_replace_all|{content_type}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb)])
+
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def _build_dev_material_pages(material: dict, ctype: str) -> list:
@@ -6446,6 +6446,9 @@ async def developer_materials_edit_start(callback: CallbackQuery, state: FSMCont
 async def developer_process_material_parts(message: Message, state: FSMContext):
     """Collects multiple messages for material content until 'Готово' is received."""
     raw_text = (message.text or message.caption or "").strip()
+    if raw_text.startswith("/") and not message.photo:
+        await message.answer("⚠️ Команди (починаються з `/`) не додаються як сторінка навчання. Надішліть текст/фото або натисніть «❌ Скасувати».")
+        return
     # Cleaner check for 'готово' (handles dots, spaces, case)
     is_done = (raw_text.lower().rstrip('.! ') == 'готово') and not message.photo
     
