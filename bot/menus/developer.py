@@ -5989,7 +5989,8 @@ async def developer_material_fix_start(callback: CallbackQuery, state: FSMContex
 
     # 2. Надсилаємо інструкцію окремим повідомленням
     instruction_text = (
-        f"🛠 <b>Виправлення сторінки {page + 1}</b>\n\n"
+        f"🛠 <b>Виправлення лише цієї сторінки</b>\n"
+        f"📅 День: <b>{day}</b> · Сторінка: <b>{page + 1} з {len(pages)}</b>\n\n"
         f"Поточний текст:\n<pre>{current_text}</pre>\n\n"
         f"{prompt_text}"
     )
@@ -6414,14 +6415,20 @@ async def developer_materials_edit_start(callback: CallbackQuery, state: FSMCont
     day = data.get("edit_day", 1)
     
     if content_type == "text":
+        material_id = data.get("edit_material_id")
+        existing_pages = []
+        if material_id:
+            existing_mat = await get_material_by_id(material_id)
+            if existing_mat and existing_mat.get("content"):
+                existing_pages = parse_material_content(existing_mat.get("content", ""))
         prompt = (
-            f"✏️ <b>Редагування тексту</b>\n\n"
+            f"➕ <b>Додавання навчання (День {day})</b>\n\n"
             f"Посада: <b>{role}</b>\n"
-            f"День: <b>{day}</b>\n\n"
-            f"Надішліть новий текстовий контент для цього матеріалу. Можна відправити кількома повідомленнями. Коли закінчите, напишіть <b>Готово</b>."
+            f"Вже є сторінок: <b>{len(existing_pages)}</b>\n\n"
+            f"Надішліть нові сторінки (текст або фото з підписом) — вони <b>додадуться в кінець</b> цього дня. Коли закінчите, напишіть <b>Готово</b>."
         )
         await state.set_state(DeveloperStates.waiting_material_parts)
-        await state.update_data(material_parts=[])
+        await state.update_data(material_parts=existing_pages)
     else:
         prompt = (
             f"🎥 <b>Редагування відео</b>\n\n"
